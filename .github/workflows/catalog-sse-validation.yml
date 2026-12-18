@@ -16,12 +16,18 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+      - name: Check out the exact release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          path: candidate
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
       - name: Validate feature head
         run: |
-          git worktree add --detach "$RUNNER_TEMP/ccr-source" "$CANDIDATE_SHA" && python3 .validation/run-checks.py "$RUNNER_TEMP/ccr-source" "$RUNNER_TEMP/ccr-sse-receipts" "$CANDIDATE_SHA"
+          python3 .validation/run-checks.py "$GITHUB_WORKSPACE/candidate" "$RUNNER_TEMP/ccr-sse-receipts" "$CANDIDATE_SHA"
       - name: Upload test receipts
         if: always()
         uses: actions/upload-artifact@v4
