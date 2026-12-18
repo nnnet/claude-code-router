@@ -1,0 +1,25 @@
+packages/core/src/agents/local-providers/codex.ts
+  s_e8357ff0ec2e28::t_4c9f9fdcc5e471 4,41-42,265-269,274,278,298-302,305,622,631-649,659-663,667
+packages/core/src/agents/local-providers/service.ts
+  s_e8357ff0ec2e28::t_0a5685a2419fb0 43,66
+packages/core/src/contracts/app.ts
+  s_e8357ff0ec2e28::t_a64a16239dd947 482,487-488,491,503
+packages/core/test/unit/agents/local-agent-provider-codex.test.mjs
+  s_e8357ff0ec2e28::t_bd9d816f593ac4 2-4,14,17-59
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c754486148ceaca20a6aa095a880e53d591f55c0",
+  "prompts": {},
+  "sessions": {
+    "s_e8357ff0ec2e28": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28877-b6ba-71d0-bb5c-b2cc6680e5ff",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "nnnet <21066097+nnnet@users.noreply.github.com>"
+    }
+  }
+}
