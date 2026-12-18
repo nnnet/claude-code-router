@@ -16,6 +16,7 @@ import { isLocalClaudeCodeOauthProviderPlugin, mergeAnthropicBetaValues } from "
 import { abortSignalMessage, formatError, omitLocalObservabilityHeaders, shouldSendBody, withCoreGatewayAuthHeader } from "@ccr/core/gateway/http/io";
 import { parseJsonObjectSafe, releaseJsonObject, serializeJsonBody, serializeJsonBodyWithModel } from "@ccr/core/gateway/http/body";
 import { resolveGatewayPublicModelId } from "@ccr/core/gateway/features/model-discovery";
+import { ccrRoutedModelHeader } from "@ccr/core/gateway/core-runtime/router-plugin-contract";
 import { activeProviderCredentials, findProviderByPublicOrInternalName, findProviderCredentialBySlug, normalizedProviderCapabilities, parseProviderCredentialInternalName, providerCapabilityForClientProtocol, providerCapabilityInternalName, providerCapabilityNameMatches, providerCredentialInternalName, providerCredentialPriority, providerCredentialRuntimeId, providerCredentialSlug, providerProtocolForClientProtocol, sanitizeHeaderValue } from "@ccr/core/providers/runtime-topology";
 import { delay } from "@ccr/core/gateway/internal/clock";
 import { retryDelayAfterNetworkError, retryDelayAfterStatus, shouldFallbackAfterStatus } from "@ccr/core/gateway/upstream/retry-policy";
@@ -23,6 +24,7 @@ import { claudeCodeOauthBetaHeader, claudeCodeOauthRequiredBeta, UpstreamRequest
 import type { ApiKeyLimitUsage, ProviderCredentialRoutingTarget, UpstreamAttempt, UpstreamFailedAttempt, UpstreamFetchResult } from "@ccr/core/gateway/internal/shared";
 import type { RouteTraceObserver } from "@ccr/core/observability/route-trace";
 import { detectSseError } from "@ccr/core/observability/request-log-store";
+import { monotonicNowMs } from "@ccr/core/observability/stream-experience";
 
 const providerCredentialSpilloverThreshold = 0.8;
 const openRouterDiscountModelHeader = "x-ccr-openrouter-discount-model";
@@ -279,6 +281,14 @@ export function rewriteCapabilityResponseHeaders(headers: Headers, config: AppCo
 }
 
 
+function routedModelHeaderForAttempt(attempt: UpstreamAttempt): string | undefined {
+  if (attempt.target?.kind === "provider") {
+    const provider = firstTargetProviderHeader(attempt.headers ?? {}) ?? providerRuntimeId(attempt.target.provider);
+    return `${provider}/${attempt.target.model}`;
+  }
+  return attempt.target?.canonicalSelector ?? normalizeRouteSelector(attempt.model);
+}
+
 export async function fetchUpstreamWithFallback(input: {
   body?: Buffer;
   config: AppConfig;
@@ -416,6 +426,16 @@ export async function fetchUpstreamWithFallback(input: {
       method: input.method,
       path: input.path
     });
+    if (index > 0) {
+      const headers = { ...attempt.headers };
+      const attemptRoutedModel = routedModelHeaderForAttempt(attempt);
+      if (attemptRoutedModel) {
+        headers[ccrRoutedModelHeader] = sanitizeHeaderValue(attemptRoutedModel);
+      } else {
+        delete headers[ccrRoutedModelHeader];
+      }
+      attempt.headers = headers;
+    }
     const hasNextAttempt = index < attempts.length - 1;
     const attemptUrl = rewriteRouteModelInUrl(input.upstreamUrl, attempt.model);
     const upstreamHeaders = {
@@ -432,6 +452,7 @@ export async function fetchUpstreamWithFallback(input: {
       attempt.target?.kind === "provider" ? attempt.target.provider.name : undefined
     );
     const attemptStartedAt = Date.now();
+    const attemptStartedAtMonoMs = monotonicNowMs();
     input.trace?.capture({
       attempt: attemptNumber,
       changes: [
@@ -447,8 +468,9 @@ export async function fetchUpstreamWithFallback(input: {
           : []),
         ...(attemptUrl !== input.upstreamUrl
           ? [{ after: attemptUrl, before: input.upstreamUrl, operation: "replace" as const, path: "/url", scope: "url" as const }]
-          : [])
-      ],
+          : []),
+        routeTraceChange("headers", `/headers/${ccrRoutedModelHeader}`, input.headers[ccrRoutedModelHeader], attempt.headers?.[ccrRoutedModelHeader])
+      ].filter(isRouteTraceChange),
       durationMs: attemptStartedAt - attemptPreparationStartedAt,
       kind: "attempt",
       name: "upstream.attempt.prepare",
@@ -510,7 +532,9 @@ export async function fetchUpstreamWithFallback(input: {
           statusCode: response.status
         });
         recordProviderCredentialOutcome(input.config, input.method, attempt, response.status, response.headers);
-        await drainResponseBody(response);
+        // Failed response bodies may never finish. Start cancellation without
+        // waiting for upstream cleanup before trying the next provider.
+        void cancelResponseBody(response);
         if (delayMs > 0) {
           await delay(delayMs, input.signal);
         }
@@ -535,7 +559,10 @@ export async function fetchUpstreamWithFallback(input: {
       return {
         attempt,
         failedAttempts,
-        response
+        response,
+        timing: {
+          attemptStartedAtMonoMs
+        }
       };
     } catch (error) {
       const message = formatError(error);
@@ -805,7 +832,7 @@ function usageAwareOpenAiChatAttemptBody(input: {
   body: Buffer | undefined;
   config: AppConfig;
   path: string;
-  target?: { protocol: GatewayProviderProtocol };
+  target?: { protocol: GatewayProviderProtocol; provider?: GatewayProviderConfig };
 }): Buffer | undefined {
   const clientProtocol = requestProtocolForPath(input.path);
   const parsedBody = parseJsonObjectSafe(input.body);
@@ -818,22 +845,47 @@ function usageAwareOpenAiChatAttemptBody(input: {
   if (providerProtocol !== "openai_chat_completions" && providerProtocol !== "openai_responses") {
     return input.body;
   }
-  const sanitizedBody = stripUnsupportedOpenAiRequestParameters(input.body);
+  if (providerProtocol === "openai_responses" && clientProtocol === "openai_responses") {
+    return input.body;
+  }
+  const sanitizedBody = stripUnsupportedOpenAiRequestParameters(input.body, {
+    // Anthropic `thinking` is meaningless to an OpenAI upstream, so it always goes. An
+    // OpenAI-protocol client's `thinking` is a vendor extension the provider must opt into.
+    dropThinkingParameters:
+      clientProtocol === "anthropic_messages" ||
+      input.target?.provider?.forwardThinkingParameters !== true
+  });
   return providerProtocol === "openai_chat_completions"
     ? usageAwareOpenAiChatBody(sanitizedBody)
     : sanitizedBody;
 }
 
 
-function stripUnsupportedOpenAiRequestParameters(body: Buffer | undefined): Buffer | undefined {
+/**
+ * Anthropic clients express thinking as a top-level `thinking` object, which OpenAI-protocol
+ * upstreams reject once the request has been converted. OpenAI-protocol clients also send
+ * `thinking` / `reasoning_split`, but there they are vendor extensions (Ark uses them to toggle
+ * reasoning), so they are only stripped for requests converted from an Anthropic client.
+ *
+ * The gate covers only the top-level parameters. Any other sanitizing this function later
+ * grows must stay outside it: those fixes apply to every request regardless of provider.
+ */
+export function stripUnsupportedOpenAiRequestParameters(
+  body: Buffer | undefined,
+  options: { dropThinkingParameters: boolean }
+): Buffer | undefined {
   const parsedBody = parseJsonObjectSafe(body);
-  if (!parsedBody || (!("thinking" in parsedBody) && !("reasoning_split" in parsedBody))) {
+  if (!parsedBody) {
     return body;
   }
   const next = { ...parsedBody };
-  delete next.thinking;
-  delete next.reasoning_split;
-  return serializeJsonBody(next);
+  let changed = false;
+  if (options.dropThinkingParameters && ("thinking" in next || "reasoning_split" in next)) {
+    delete next.thinking;
+    delete next.reasoning_split;
+    changed = true;
+  }
+  return changed ? serializeJsonBody(next) : body;
 }
 
 
@@ -1179,9 +1231,7 @@ function isRouteTraceChange(value: RequestRouteTraceChange | undefined): value i
 // instead of a success it cannot parse.
 const IN_STREAM_FAILURE_STATUS = 529;
 
-// Ceiling on the bytes buffered while looking for the first real event. A
-// provider that sends headers and then stalls must not hold the attempt open,
-// so past this the response is forwarded unjudged.
+// After this many buffered bytes, let the streaming pipeline take over.
 const STREAM_PEEK_MAX_BYTES = 64 * 1024;
 
 type PeekedUpstreamResponse = {
@@ -1264,11 +1314,17 @@ async function peekUpstreamStreamFailure(
     if (signal?.aborted) {
       throw error;
     }
+    // Let the streaming pipeline deliver any partial frame and report the
+    // transport failure using the client's protocol.
+    if (bufferedBytes > 0) {
+      return { response: responseWithReplayedStream(response, buffered, reader) };
+    }
     streamError = formatError(error);
   }
 
   if (streamError !== undefined) {
-    await reader.cancel().catch(() => undefined);
+    // Let the next attempt proceed even if upstream cleanup is still pending.
+    void reader.cancel().catch(() => undefined);
     return { response: inStreamFailureResponse(response, concatChunks(buffered)), streamError };
   }
   return { response: responseWithReplayedStream(response, buffered, reader) };
@@ -1321,24 +1377,24 @@ function responseWithReplayedStream(
   buffered: Uint8Array[],
   reader: ReadableStreamDefaultReader<Uint8Array>
 ): Response {
+  let nextBufferedChunk = 0;
   const body = new ReadableStream<Uint8Array>({
     cancel(reason) {
       return reader.cancel(reason);
     },
     async pull(controller) {
+      if (nextBufferedChunk < buffered.length) {
+        controller.enqueue(buffered[nextBufferedChunk++]);
+        return;
+      }
       const { done, value } = await reader.read();
       if (done) {
         controller.close();
         return;
       }
       controller.enqueue(value);
-    },
-    start(controller) {
-      for (const chunk of buffered) {
-        controller.enqueue(chunk);
-      }
     }
-  });
+  }, { highWaterMark: 0 });
   return new Response(body, {
     headers: peekedResponseHeaders(source),
     status: source.status,
@@ -1373,20 +1429,12 @@ function concatChunks(chunks: Uint8Array[]): Uint8Array {
   return merged;
 }
 
-async function drainResponseBody(response: Response): Promise<void> {
-  try {
-    await response.arrayBuffer();
-  } catch {
-    // The failed attempt is already being skipped; body drain errors should not block the next attempt.
-  }
-}
-
 
 export async function cancelResponseBody(response: Response): Promise<void> {
   try {
     await response.body?.cancel();
   } catch {
-    // The client already disconnected; best-effort upstream cleanup must not mask that expected path.
+    // Cleanup after a failed attempt or client disconnect must not mask the original outcome.
   }
 }
 

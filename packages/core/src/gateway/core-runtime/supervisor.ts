@@ -6,7 +6,7 @@ import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { networkInterfaces } from "node:os";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { delimiter as pathDelimiter, join as pathJoin, resolve as pathResolve } from "node:path";
+import { delimiter as pathDelimiter, dirname as pathDirname, join as pathJoin, resolve as pathResolve } from "node:path";
 import { CONFIGDIR } from "@ccr/core/config/constants";
 import {
   deletePersistedRuntimeState,
@@ -15,6 +15,7 @@ import {
 } from "@ccr/core/config/config-repository";
 import type { AppConfig, GatewayNetworkEndpoint } from "@ccr/core/contracts/app";
 import { fetchWithSystemProxy } from "@ccr/core/proxy/system-proxy-fetch";
+import { uniqueStrings } from "@ccr/core/gateway/internal/collections";
 import { isRecord, numberValue, stringValue } from "@ccr/core/gateway/internal/value";
 import { formatError, readHeader } from "@ccr/core/gateway/http/io";
 import { coreGatewayAuthHeader, coreGatewayAuthTokenEnv, gatewayEntryOverrideEnv, gatewayPackageCandidates, gatewayRuntimeMarkerFile, requireFromHere } from "@ccr/core/gateway/internal/shared";
@@ -22,11 +23,19 @@ import type { CoreGatewayHealth, ManagedGatewayRuntimeMarker } from "@ccr/core/g
 import { delay } from "@ccr/core/gateway/internal/clock";
 
 const gatewayRuntimeStateKey = "gateway";
-const gatewayConfigAcceptanceTimeoutMs = 5_000;
+// The config-acceptance budget spans child spawn, the gateway module
+// require(), and the IPC round-trip through the parent event loop, so a
+// loaded host legitimately needs well more than the old hardcoded 5s.
+const defaultGatewayConfigAcceptanceTimeoutMs = 30_000;
 const gatewayStartupTimeoutMs = 15_000;
 const gatewayChildOutputLimit = 4000;
 const privateDirMode = 0o700;
 const privateFileMode = 0o600;
+const routerPluginSupportMarkers = [
+  "requestTransforms",
+  "routeResolvers",
+  "httpRoutes"
+];
 
 const gatewayChildOutput = new WeakMap<ChildProcess, { stderr: string; stdout: string }>();
 
@@ -40,6 +49,28 @@ export type SpawnedGatewayProcess = {
   configAccepted: Promise<void>;
 };
 
+// The managed gateway fetches upstreams with globalThis.fetch (undici), whose
+// default headersTimeout is 300000ms. Without this preload, any API_TIMEOUT_MS
+// above 300s is silently ignored for time-to-first-header (issue #1610).
+// Note: with a positive timeout this writes the preload file to CONFIGDIR as a
+// side effect, before the spawn that consumes it happens.
+export function gatewayChildPreloadEnvAndArgs(config: Pick<AppConfig, "API_TIMEOUT_MS">): {
+  env: Record<string, string>;
+  extraArgs: string[];
+} {
+  const timeoutMs = Math.trunc(Number(config.API_TIMEOUT_MS) || 0);
+  if (timeoutMs <= 0) {
+    return { env: {}, extraArgs: [] };
+  }
+  return {
+    env: {
+      CCR_UPSTREAM_TIMEOUT_MS: String(timeoutMs),
+      CCR_UNDICI_MODULE: resolveUndiciProxyAgentModule()
+    },
+    extraArgs: ["--require", writeGatewayFetchPreloadFile()]
+  };
+}
+
 export function spawnGatewayProcess(
   config: AppConfig,
   gatewayConfig: Record<string, unknown>,
@@ -48,16 +79,23 @@ export function spawnGatewayProcess(
   coreAuthToken: string
 ): SpawnedGatewayProcess {
   const gatewayEntry = resolveGatewayEntry();
-  const fetchPreloadFile = writeGatewayFetchPreloadFile();
   const nodeRuntime = resolveGatewayNodeRuntime();
-  const env = createGatewayProcessEnv(config, upstreamProxyUrl, runtimeId, coreAuthToken, nodeRuntime.electronRunAsNode);
+  const preload = gatewayChildPreloadEnvAndArgs(config);
+  const env = {
+    ...createGatewayProcessEnv(config, upstreamProxyUrl, runtimeId, coreAuthToken, nodeRuntime.electronRunAsNode),
+    ...preload.env
+  };
   const gatewayBootstrapEntry = resolveGatewayBootstrapEntry();
-  const args = ["--require", fetchPreloadFile, gatewayBootstrapEntry];
+  const args = [...preload.extraArgs, gatewayBootstrapEntry];
   const child = spawn(nodeRuntime.command, args, {
     cwd: CONFIGDIR,
     env,
     serialization: "advanced",
-    stdio: ["ignore", "pipe", "pipe", "ipc"]
+    stdio: ["ignore", "pipe", "pipe", "ipc"],
+    // The gateway runs headless behind the daemonized service. On Windows a
+    // console child of a console-less parent allocates a fresh console window,
+    // which would flash a cmd shell on every (re)start.
+    windowsHide: true
   });
   captureGatewayChildOutput(child);
   if (!child.send) {
@@ -91,6 +129,19 @@ export function spawnGatewayProcess(
     child,
     configAccepted: acceptance.promise
   };
+}
+
+// CCR_GATEWAY_CONFIG_TIMEOUT_MS tunes the startup budget above for hosts
+// whose process spawn / module load times exceed the default under load.
+export function gatewayConfigAcceptanceTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.CCR_GATEWAY_CONFIG_TIMEOUT_MS?.trim();
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 1_000) {
+      return Math.trunc(parsed);
+    }
+  }
+  return defaultGatewayConfigAcceptanceTimeoutMs;
 }
 
 function monitorGatewayConfigAcceptance(child: ChildProcess): {
@@ -129,9 +180,10 @@ function monitorGatewayConfigAcceptance(child: ChildProcess): {
     const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
       finish(new Error(formatCoreGatewayChildExit(child, code, signal, "before accepting runtime config")));
     };
+    const acceptanceTimeoutMs = gatewayConfigAcceptanceTimeoutMs();
     const timer = setTimeout(() => {
-      finish(new Error(`Core gateway did not accept runtime config within ${gatewayConfigAcceptanceTimeoutMs}ms.`));
-    }, gatewayConfigAcceptanceTimeoutMs);
+      finish(new Error(`Core gateway did not accept runtime config within ${acceptanceTimeoutMs}ms. Set CCR_GATEWAY_CONFIG_TIMEOUT_MS to raise this limit.`));
+    }, acceptanceTimeoutMs);
     rejectAcceptance = (error) => finish(error);
     child.on("message", onMessage);
     child.once("error", onError);
@@ -198,6 +250,78 @@ export function resolveLocalAgentAuthProviderHookEntry(): string {
         ]
       : [])
   ].find((candidate) => existsSync(candidate)) ?? pathJoin(__dirname, "local-agent-auth-provider-hook.js");
+}
+
+export function resolveRouterPluginEntry(): string {
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  return [
+    pathJoin(__dirname, "router-plugin.js"),
+    pathJoin(process.cwd(), ".test-dist", "core", "runtime", "router-plugin.js"),
+    ...(resourcesPath
+      ? [
+          pathJoin(resourcesPath, "app.asar", "dist", "main", "router-plugin.js"),
+          pathJoin(resourcesPath, "app", "dist", "main", "router-plugin.js")
+        ]
+      : [])
+  ].find((candidate) => existsSync(candidate)) ?? pathJoin(__dirname, "router-plugin.js");
+}
+
+export function gatewayRuntimeSupportsRouterPlugin(): boolean {
+  const override = process.env[gatewayEntryOverrideEnv]?.trim();
+  if (override) {
+    return gatewayEntrySupportsRouterPlugin(pathResolve(override));
+  }
+
+  const bundledEntry = resolveBundledGatewayEntry();
+  if (bundledEntry) {
+    return gatewayEntrySupportsRouterPlugin(bundledEntry);
+  }
+
+  for (const packageName of gatewayPackageCandidates) {
+    try {
+      if (gatewayEntrySupportsRouterPlugin(requireFromHere.resolve(packageName))) {
+        return true;
+      }
+    } catch {
+      // Try the next known package name.
+    }
+  }
+  return false;
+}
+
+function gatewayEntrySupportsRouterPlugin(entry: string): boolean {
+  return gatewayFileSupportsRouterPlugin(entry) || gatewayPackageSupportsRouterPlugin(packageRootForEntry(entry));
+}
+
+function gatewayPackageSupportsRouterPlugin(packageRoot: string | undefined): boolean {
+  if (!packageRoot) {
+    return false;
+  }
+  return gatewayFileSupportsRouterPlugin(pathJoin(packageRoot, "dist", "index.js"));
+}
+
+function gatewayFileSupportsRouterPlugin(file: string): boolean {
+  try {
+    const source = readFileSync(file, "utf8");
+    return routerPluginSupportMarkers.every((marker) => source.includes(marker));
+  } catch {
+    return false;
+  }
+}
+
+function packageRootForEntry(entry: string): string | undefined {
+  let current = pathDirname(entry);
+  for (let depth = 0; depth < 8; depth += 1) {
+    if (existsSync(pathJoin(current, "package.json"))) {
+      return current;
+    }
+    const parent = pathDirname(current);
+    if (parent === current) {
+      return undefined;
+    }
+    current = parent;
+  }
+  return undefined;
 }
 
 function resolveGatewayEntry(): string {
@@ -271,6 +395,11 @@ function createGatewayProcessEnv(
   coreAuthToken: string,
   electronRunAsNode: boolean
 ): NodeJS.ProcessEnv {
+  const publicGatewayMode = config.gateway.coreHost === config.gateway.host &&
+    config.gateway.corePort === config.gateway.port;
+  const authTokens = publicGatewayMode
+    ? publicGatewayAuthTokens(config, coreAuthToken)
+    : [coreAuthToken];
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     AUTH_ENABLED: "true",
@@ -278,11 +407,9 @@ function createGatewayProcessEnv(
     AUTH_REQUIRED: "true",
     AUTH_STATIC_API_KEY_BEARER_ONLY: "false",
     AUTH_STATIC_API_KEY_ENV: coreGatewayAuthTokenEnv,
-    AUTH_STATIC_API_KEY_HEADER: coreGatewayAuthHeader,
+    AUTH_STATIC_API_KEY_HEADER: publicGatewayMode ? "authorization" : coreGatewayAuthHeader,
     CCR_GATEWAY_RUNTIME_ID: runtimeId,
-    CCR_UNDICI_MODULE: resolveUndiciProxyAgentModule(),
-    CCR_UPSTREAM_TIMEOUT_MS: String(gatewayUpstreamTimeoutMs(config)),
-    [coreGatewayAuthTokenEnv]: coreAuthToken,
+    [coreGatewayAuthTokenEnv]: authTokens.join(","),
     HOST: config.gateway.coreHost,
     PORT: String(config.gateway.corePort)
   };
@@ -323,9 +450,12 @@ function createGatewayProcessEnv(
   return env;
 }
 
-function gatewayUpstreamTimeoutMs(config: AppConfig): number {
-  const value = Number(config.API_TIMEOUT_MS);
-  return Number.isFinite(value) && value >= 0 ? Math.trunc(value) : 0;
+export function publicGatewayAuthTokens(config: AppConfig, coreAuthToken: string): string[] {
+  return uniqueStrings([
+    coreAuthToken,
+    ...(Array.isArray(config.APIKEYS) ? config.APIKEYS.map((apiKey) => apiKey.key) : []),
+    config.APIKEY
+  ]);
 }
 
 function resolveGatewayNodeRuntime(): GatewayNodeRuntime {

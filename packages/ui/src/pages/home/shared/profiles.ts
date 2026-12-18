@@ -143,8 +143,7 @@ export function profileModelProviderMatchesQuery(provider: ProfileModelProviderO
   return (
     provider.name.toLowerCase().includes(normalizedQuery) ||
     provider.models.some((model) =>
-      model.toLowerCase().includes(normalizedQuery) ||
-      profileModelOptionDisplayName(provider, model).toLowerCase().includes(normalizedQuery)
+      profileModelMatchesQuery(provider.name, model, normalizedQuery, profileModelOptionDisplayName(provider, model))
     )
   );
 }
@@ -154,9 +153,8 @@ export function profileModelMatchesQuery(providerName: string, model: string, qu
   if (!normalizedQuery) {
     return true;
   }
-  return providerName.toLowerCase().includes(normalizedQuery) ||
-    model.toLowerCase().includes(normalizedQuery) ||
-    (displayName ?? "").toLowerCase().includes(normalizedQuery);
+  return `${providerName}/${model}`.toLowerCase().includes(normalizedQuery) ||
+    (displayName !== undefined && `${providerName}/${displayName}`.toLowerCase().includes(normalizedQuery));
 }
 
 export function profileModelOptionDisplayName(provider: ProfileModelProviderOption | undefined, model: string): string {
@@ -459,6 +457,89 @@ function profileRoutingConfigFromDraft(draft: AddProfileDraft): ProfileRoutingCo
   };
 }
 
+export function parseClaudeSettingsDraft(value: string): Record<string, unknown> | undefined {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  try {
+    return normalizeClaudeSettingsConfig(JSON.parse(trimmed));
+  } catch {
+    return undefined;
+  }
+}
+
+export function isClaudeSettingsDraftValid(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return true;
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    return isPlainRecord(parsed);
+  } catch {
+    return false;
+  }
+}
+
+export function formatClaudeSettingsDraft(value: unknown): string {
+  const settings = normalizeClaudeSettingsConfig(value);
+  return settings ? JSON.stringify(settings, null, 2) : "{}";
+}
+
+export function normalizeClaudeSettingsConfig(value: unknown): Record<string, unknown> | undefined {
+  if (!isPlainRecord(value)) {
+    return undefined;
+  }
+  const normalized = normalizeClaudeSettingsObject(value);
+  return Object.keys(normalized).length > 0 ? normalized : undefined;
+}
+
+function normalizeClaudeSettingsObject(value: Record<string, unknown>): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const [rawKey, rawValue] of Object.entries(value)) {
+    const key = rawKey.trim();
+    if (!key || key === "__proto__" || key === "constructor" || key === "prototype") {
+      continue;
+    }
+    const item = normalizeClaudeSettingsValue(rawValue);
+    if (item !== undefined) {
+      result[key] = item;
+    }
+  }
+  return result;
+}
+
+function normalizeClaudeSettingsValue(value: unknown): unknown {
+  if (value === null || typeof value === "string" || typeof value === "boolean") {
+    return value;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : undefined;
+  }
+  if (Array.isArray(value)) {
+    return value
+      .map(normalizeClaudeSettingsValue)
+      .filter((item) => item !== undefined);
+  }
+  if (isPlainRecord(value)) {
+    return normalizeClaudeSettingsObject(value);
+  }
+  return undefined;
+}
+
+function claudeSettingsCount(value: unknown): number {
+  const settings = normalizeClaudeSettingsConfig(value);
+  return settings ? countClaudeSettingsLeaves(settings) : 0;
+}
+
+function countClaudeSettingsLeaves(value: unknown): number {
+  if (!isPlainRecord(value) || Object.keys(value).length === 0) {
+    return 1;
+  }
+  return Object.values(value).reduce<number>((count, item) => count + countClaudeSettingsLeaves(item), 0);
+}
+
 export function createProfileDraft(agent: ProfileConfig["agent"] = "claude-code", name?: string): AddProfileDraft {
   const surface = agent === "workbuddy" || agent === "zcode" || agent === "claude-design" ? "app" : "cli";
   return {
@@ -466,6 +547,9 @@ export function createProfileDraft(agent: ProfileConfig["agent"] = "claude-code"
     appPath: "",
     availableModels: [],
     ...createBotGatewayDraft(),
+    claudeSettingsText: "{}",
+    codexNativeImageGeneration: false,
+    codexNativeImageModel: "",
     configFile: defaultCodexConfigFile(agent),
     envRows: agent === "claude-code" ? keyValueRowsFromRecord(claudeCodeProfileEnv()) : [],
     fableModel: "",
@@ -518,6 +602,7 @@ export function createProfileDraftFromProfile(profile: ProfileConfig, botConfigs
       appPath: profile.appPath ?? "",
       botConfigId,
       botEnabled: surface !== "cli" && Boolean(selectedBot || profile.botGateway?.enabled),
+      claudeSettingsText: formatClaudeSettingsDraft(profile.claudeSettings),
       envRows: keyValueRowsFromRecord(claudeCodeProfileEnv(profile.env ?? {})),
       availableModels: profileDraftAvailableModels(profile),
       fableModel: profile.fableModel ?? "",
@@ -562,6 +647,8 @@ export function createProfileDraftFromProfile(profile: ProfileConfig, botConfigs
     availableModels: profileDraftAvailableModels(profile),
     botConfigId,
     botEnabled: surface !== "cli" && Boolean(selectedBot || profile.botGateway?.enabled),
+    codexNativeImageGeneration: Boolean(profile.codexNativeImageGeneration),
+    codexNativeImageModel: profile.codexNativeImageModel ?? "",
     configFile: profile.configFile ?? defaultCodexConfigFile(profile.agent),
     envRows: keyValueRowsFromRecord(codexCompatibleProfileEnv(profile.env ?? {})),
     managedCompact: Boolean(profile.managedCompact),
@@ -579,6 +666,9 @@ export function isProfileDraftSubmittable(draft: AddProfileDraft): boolean {
     return false;
   }
   if (!validateProfileEnvRows(draft.envRows)) {
+    return false;
+  }
+  if (draft.agent === "claude-code" && !isClaudeSettingsDraftValid(draft.claudeSettingsText)) {
     return false;
   }
   const botAllowed = draft.surface !== "cli";
@@ -648,6 +738,9 @@ export function profileConfigFromDraft(
     appPath: draft.appPath,
     availableModels: profileConfigAvailableModelsFromDraft(draft),
     ...botGateway,
+    claudeSettings: draft.agent === "claude-code" ? parseClaudeSettingsDraft(draft.claudeSettingsText) : undefined,
+    codexNativeImageGeneration: draft.codexNativeImageGeneration,
+    codexNativeImageModel: draft.codexNativeImageModel,
     configFile: draft.configFile,
     enabled: existingProfile?.enabled ?? true,
     env: draft.agent === "claude-code"
@@ -706,6 +799,7 @@ function botGatewayHandoffFromProfileDraft(
 export function createBotGatewayConfigDraft(config?: BotGatewaySavedConfig): BotGatewayConfigDraft {
   const botDraft = createBotGatewayDraft(config?.botGateway);
   const bot = normalizeBotGatewayRuntimeConfig(config?.botGateway) ?? fallbackConfig.botGateway;
+  const platform = botDraft.botPlatform === "none" ? "weixin-ilink" : botDraft.botPlatform;
   return {
     botAuthFields: botDraft.botAuthFields,
     botAuthType: botDraft.botAuthType,
@@ -719,10 +813,10 @@ export function createBotGatewayConfigDraft(config?: BotGatewaySavedConfig): Bot
     botMaxTurnMinutes: String(Math.max(1, Math.round(bot.maxTurnTimeMs / 60_000))),
     botMediaEnabled: bot.mediaEnabled,
     botMessageChunkChars: String(bot.messageChunkChars),
-    botPlatform: botDraft.botPlatform === "none" ? "weixin-ilink" : botDraft.botPlatform,
+    botPlatform: platform,
     botSessionIdleMinutes: String(bot.sessionIdleMinutes),
     botShellEnabled: bot.shellEnabled,
-    botStreamReplies: bot.streamReplies,
+    botStreamReplies: platform === "weixin-ilink" ? false : bot.streamReplies,
     name: config?.name ?? ""
   };
 }
@@ -803,7 +897,7 @@ function botGatewayConfigFromDraft(
     sourceDir: "",
     startupTimeoutMs: fallbackConfig.botGateway.startupTimeoutMs,
     stateDir: existingBotGateway?.stateDir?.trim() || createBotGatewayStateDir(configId),
-    streamReplies: draft.botStreamReplies,
+    streamReplies: platform === "weixin-ilink" ? false : draft.botStreamReplies,
     tenantId: existingBotGateway?.tenantId?.trim() || createBotGatewayTenantId(configName || configId)
   };
   return config;
@@ -1202,6 +1296,10 @@ export function profileSummaryItems(
   const envSummaryItems = envCount > 0
     ? [{ label: t("Environment variables"), value: String(envCount) }]
     : [];
+  const claudeSettingsItemCount = profile.agent === "claude-code" ? claudeSettingsCount(profile.claudeSettings) : 0;
+  const claudeSettingsSummaryItems = claudeSettingsItemCount > 0
+    ? [{ label: t("Claude settings"), value: String(claudeSettingsItemCount) }]
+    : [];
   const appPath = profile.appPath?.trim() || "";
   const appPathSummaryItems = appPath && surface !== "cli" && profile.agent !== "zcode"
     ? [{ label: t("APP_PATH"), value: appPath }]
@@ -1265,6 +1363,7 @@ export function profileSummaryItems(
       ...routingSummaryItems,
       ...botSummaryItems,
       ...appPathSummaryItems,
+      ...claudeSettingsSummaryItems,
       ...envSummaryItems
     ];
   }
@@ -1313,11 +1412,13 @@ export function normalizeProfileItem(profile: ProfileConfig, index: number): Pro
   const routing = normalizeProfileRoutingConfig(profile.routing);
   if (agent === "claude-code") {
     const appPath = profile.appPath?.trim() || "";
+    const claudeSettings = normalizeClaudeSettingsConfig(profile.claudeSettings);
     return {
       agent: "claude-code",
       ...(surface !== "cli" && appPath ? { appPath } : {}),
       ...(botConfigId ? { botConfigId } : {}),
       ...(botGateway ? { botGateway } : {}),
+      ...(claudeSettings ? { claudeSettings } : {}),
       ...(availableModels ? { availableModels } : {}),
       enabled: profile.enabled,
       env: claudeCodeProfileEnv(env),
@@ -1372,6 +1473,8 @@ export function normalizeProfileItem(profile: ProfileConfig, index: number): Pro
     cliMiddleware: true,
     codexCliPath: "",
     codexHome: "",
+    ...(agent === "codex" && profile.codexNativeImageGeneration ? { codexNativeImageGeneration: true } : {}),
+    ...(agent === "codex" ? { codexNativeImageModel: profile.codexNativeImageModel?.trim() || undefined } : {}),
     configFormat: "separate_profile_files",
     configFile: normalizeCodexConfigFileForAgent(agent, profile.configFile),
     enabled: profile.enabled,
@@ -1402,6 +1505,7 @@ export function legacyProfileItemsFromProfileConfig(profile: AppConfig["profile"
   return [
     normalizeProfileItem({
       agent: "claude-code",
+      claudeSettings: profile.claudeCode.claudeSettings,
       enabled: profile.claudeCode.enabled,
       env: claudeCodeProfileEnv(),
       fableModel: profile.claudeCode.fableModel,
@@ -1422,6 +1526,8 @@ export function legacyProfileItemsFromProfileConfig(profile: AppConfig["profile"
       cliMiddleware: profile.codex.cliMiddleware,
       codexCliPath: profile.codex.codexCliPath,
       codexHome: profile.codex.codexHome,
+      codexNativeImageGeneration: profile.codex.codexNativeImageGeneration,
+      codexNativeImageModel: profile.codex.codexNativeImageModel,
       configFormat: profile.codex.configFormat,
       configFile: profile.codex.configFile,
       enabled: profile.codex.enabled,
@@ -1477,9 +1583,12 @@ export function normalizeUnknownProfileItem(value: Record<string, unknown>, inde
           : undefined,
     botConfigId: typeof value.botConfigId === "string" ? value.botConfigId : typeof value.bot_config_id === "string" ? value.bot_config_id : undefined,
     botGateway: normalizeBotGatewayRuntimeConfig(value.botGateway ?? value.bot_gateway ?? value.bot),
+    claudeSettings: normalizeClaudeSettingsConfig(value.claudeSettings ?? value.claude_settings),
     cliMiddleware: typeof value.cliMiddleware === "boolean" ? value.cliMiddleware : undefined,
     codexCliPath: typeof value.codexCliPath === "string" ? value.codexCliPath : undefined,
     codexHome: typeof value.codexHome === "string" ? value.codexHome : undefined,
+    codexNativeImageGeneration: value.codexNativeImageGeneration === true,
+    codexNativeImageModel: typeof value.codexNativeImageModel === "string" ? value.codexNativeImageModel : undefined,
     configFormat: typeof value.configFormat === "string" ? normalizeCodexConfigFormat(value.configFormat) : undefined,
     configFile: typeof value.configFile === "string" ? value.configFile : undefined,
     enabled: typeof value.enabled === "boolean" ? value.enabled : true,

@@ -1,6 +1,7 @@
+import { requestLogOutcome } from "@ccr/core/contracts/app";
 import { randomUUID } from "node:crypto";
-import { closeSync, copyFileSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { closeSync, copyFileSync, existsSync, fstatSync, mkdirSync, opendirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { REQUEST_LOG_BODIES_DIR, REQUEST_LOGS_DB_FILE } from "@ccr/core/config/constants";
 import { decodeClaudeAppGatewayRouteId } from "@ccr/core/agents/claude-app/gateway-routes";
@@ -20,6 +21,8 @@ import { maxRequestLogBodyBytes, rawTraceHardMaxBodyBytes } from "@ccr/core/obse
 import { compactBase64ImagePayloads } from "@ccr/core/observability/request-log-body";
 import { requestLogRequestedModel, requestLogResponseModel } from "@ccr/core/observability/request-log-model";
 import { isSensitiveRequestLogHeaderName } from "@ccr/core/observability/sensitive-headers";
+import { inferGatewayClient } from "@ccr/core/gateway/http/io";
+import { createSseBoundaryTracker, type SseBoundaryRepair } from "@ccr/core/gateway/request/sse-terminal";
 import type {
   AgentAnalysisAgentRow,
   AgentAnalysisConversationItem,
@@ -63,6 +66,8 @@ import type {
   RequestRouteTrace,
   RequestRouteTraceHop,
   RequestRouteTraceSnapshot,
+  RequestStreamMetrics,
+  StreamSpeedSampleStatus,
   UsageStatsRange
 } from "@ccr/core/contracts/app";
 
@@ -101,6 +106,8 @@ type RequestLogStoredOutcome = {
   hasRequestBody: boolean;
   hasResponseBody: boolean;
   ok: boolean;
+  responseBodyContentType: string;
+  responseBodyText: string;
   statusCode: number;
 };
 
@@ -133,6 +140,7 @@ export type RequestLogRecordInput = {
   requestId?: string;
   resolvedModel?: string;
   routeTrace?: RequestRouteTrace;
+  streamMetrics?: RequestStreamMetrics;
   responseBodyText?: string;
   responseBodySizeBytes?: number;
   responseBodyTruncated?: boolean;
@@ -144,12 +152,17 @@ export type RequestLogRecordInput = {
 };
 
 export type RequestLogRawTraceUpdateInput = {
+  pricing?: ProviderModelPricing;
+  allowStandaloneRecord?: boolean;
   attempt?: number;
   bodyCapturePolicy?: "all" | "errors" | "none";
   bundleCapturedAt?: string;
   bundleId?: string;
+  client?: string;
+  completedAt?: string;
   deferBodyCaptureUntilRecord?: boolean;
   deferOutcomeUntilRecord?: boolean;
+  durationMs?: number;
   method?: string;
   model?: string;
   path?: string;
@@ -168,6 +181,7 @@ export type RequestLogRawTraceUpdateInput = {
   responseBodyText?: string;
   responseBodyTruncated?: boolean;
   responseHeaders?: HeaderRecord;
+  startedAt?: string;
   statusCode?: number;
   url?: string;
 };
@@ -209,6 +223,7 @@ export type RequestLogStoreWriteResult = {
 };
 
 type StoredRequestLogEntry = {
+  activeOutputMs?: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
   client: string;
@@ -223,13 +238,17 @@ type StoredRequestLogEntry = {
   id: number;
   inputTokens: number;
   isStream: boolean;
+  maxInterEventGapMs?: number;
   method: string;
   model: string;
   ok: boolean;
   outputTokens: number;
+  outputTokensPerSecond?: number;
   path: string;
+  p95InterEventGapMs?: number;
   provider: string;
   reasoningTokens: number;
+  responseHeadersMs?: number;
   requestedModel: string;
   requestBody: RequestLogBody;
   requestHeaders: Record<string, string | string[]>;
@@ -244,7 +263,12 @@ type StoredRequestLogEntry = {
   responseModel: string;
   responseHeaders: Record<string, string | string[]>;
   statusCode: number;
+  streamSpeedSampleStatus?: StreamSpeedSampleStatus;
+  tailMs?: number;
+  timeToFirstSignalMs?: number;
+  timeToFirstTextMs?: number;
   totalTokens: number;
+  upstreamTimeToFirstSignalMs?: number;
   url: string;
 };
 
@@ -318,7 +342,17 @@ type StreamedToolCallInput = {
 
 export type SseErrorDetector = {
   append: (chunk: Buffer | string) => string | undefined;
+  /**
+   * Bytes a writer must send before its own frame so that frame starts a new
+   * SSE event instead of being absorbed by a partial line or an open event.
+   */
+  boundaryRepair: () => SseBoundaryRepair;
   finish: () => string | undefined;
+  /**
+   * True once a *complete*, blank-line-delimited terminal event was dispatched
+   * to the client. A newline-terminated field or a flush-invented partial event
+   * was never delivered, so it does not count.
+   */
   hasTerminalEvent: () => boolean;
   read: () => string | undefined;
 };
@@ -395,6 +429,8 @@ export class RequestLogStore {
   private insertRequestStatement?: BetterSqliteStatement;
   private insertRouteTraceStatement?: BetterSqliteStatement;
   private lastRetentionCleanupDay?: string;
+  private bodySweep?: Generator<string>;
+  private bodySweepCompletedAt = 0;
   private revision = 0;
   private analysisCache?: AgentAnalysisCacheEntry;
 
@@ -424,6 +460,8 @@ export class RequestLogStore {
     this.initPromise = undefined;
     this.insertRequestStatement = undefined;
     this.insertRouteTraceStatement = undefined;
+    this.bodySweep?.return(undefined);
+    this.bodySweep = undefined;
     database?.close();
   }
 
@@ -433,6 +471,7 @@ export class RequestLogStore {
     const orderedCommands = [...commands].sort((left, right) => left.sequence - right.sequence);
     const pricingRefreshNeeded = batchNeedsUsagePricing(database, orderedCommands) &&
       usagePriceCatalogNeedsRefresh();
+    this.pruneOldRequestLogs(database);
     database.exec("BEGIN IMMEDIATE");
     try {
       for (const command of orderedCommands) {
@@ -443,7 +482,7 @@ export class RequestLogStore {
             const pending = this.takePendingRawTraceUpdate(database, requestId);
             if (pending) {
               if (command.input.captureBody === false) {
-                deleteRequestLogBodyRefs(this.bodyDir, bodyRefsFromRawTraceInput(pending));
+                deleteRequestLogBodyRefs(database, this.bodyDir, bodyRefsFromRawTraceInput(pending));
               }
               const pendingInput = command.input.captureBody === false
                 ? suppressRequestLogRawTraceBodies(pending)
@@ -460,6 +499,13 @@ export class RequestLogStore {
         if (bundleId && hasProcessedRawTraceBundle(database, bundleId)) {
           continue;
         }
+        if (command.input.allowStandaloneRecord && !hasRequestLogWithRequestId(database, command.input.requestId.trim())) {
+          await this.record(standaloneRecordInputFromRawTrace(command.input, command.rawTraceFiles));
+          if (bundleId) {
+            rememberProcessedRawTraceBundle(database, bundleId, command.input.requestId.trim());
+          }
+          continue;
+        }
         const rawTraceInput = this.prepareRawTraceInput(command.input, command.rawTraceFiles);
         const applied = await this.updateFromRawTrace(rawTraceInput);
         if (bundleId && applied) {
@@ -469,9 +515,11 @@ export class RequestLogStore {
         }
       }
       database.exec("COMMIT");
+      flushRequestLogBodyDeletes(database, this.bodyDir);
       return { pricingRefreshNeeded };
     } catch (error) {
       if (database.inTransaction) database.exec("ROLLBACK");
+      flushRequestLogBodyDeletes(database, this.bodyDir);
       throw error;
     }
   }
@@ -621,169 +669,184 @@ export class RequestLogStore {
     const cost = database.inTransaction
       ? estimateUsageCostUsdFromLoadedCatalog(costInput)
       : await estimateUsageCostUsd(costInput);
-    const capturedRequestBody = bodyFromBuffer(
-      input.requestBody,
-      headerValue(requestHeaders, "content-type"),
-      { bodyDir: this.bodyDir, side: "request" }
-    );
-    const requestBody: RequestLogBody = {
-      ...capturedRequestBody,
-      sizeBytes: Math.max(capturedRequestBody.sizeBytes, normalizeCount(input.requestBodySizeBytes)),
-      truncated: capturedRequestBody.truncated || Boolean(input.requestBodyTruncated)
-    };
-    const responseBody = bodyFromText(
-      responseBodyText,
-      headerValue(responseHeaders, "content-type"),
-      Boolean(input.responseBodyTruncated),
-      input.responseBodySizeBytes,
-      undefined,
-      { bodyDir: this.bodyDir, side: "response" }
-    );
-    const isStream = inferRequestLogIsStream({
-      path: input.path,
-      requestBodyText: requestBody.encoding === "utf8" ? requestBody.text : undefined,
-      requestHeaders,
-      responseBodyContentType: responseBody.contentType,
-      responseHeaders,
-      url: input.url
-    });
-
-    const statement = this.insertRequestStatement ??= database.prepare(`
-      INSERT OR IGNORE INTO request_logs (
-        created_at,
-        completed_at,
-        request_id,
-        event_id,
-        client,
-        method,
-        path,
-        url,
-        provider,
-        credential_id,
-        credential_chain,
-        credential_saturated,
-        model,
-        requested_model,
-        resolved_model,
-        response_model,
-        route_trace_version,
-        route_hop_count,
-        route_attempt_count,
-        route_trace_truncated,
-        is_stream,
-        status_code,
-        ok,
-        duration_ms,
-        input_tokens,
-        output_tokens,
-        reasoning_tokens,
-        cache_read_tokens,
-        cache_write_tokens,
-        total_tokens,
-        cost_usd,
-        pricing_json,
-        request_headers,
-        response_headers,
-        request_body_text,
-        request_body_encoding,
-        request_body_content_type,
-        request_body_size_bytes,
-        request_body_truncated,
-        request_body_ref,
-        response_body_text,
-        response_body_encoding,
-        response_body_content_type,
-        response_body_size_bytes,
-        response_body_truncated,
-        response_body_ref,
-        error
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    let inserted = false;
-    const insert = () => {
-      const result = statement.run(
-        input.startedAt,
-        input.completedAt ?? new Date().toISOString(),
-        input.requestId ?? "",
-        input.eventId ?? "",
-        normalizeLabel(input.client, "unknown"),
-        input.method,
-        input.path,
-        input.url,
-        providerName,
-        credentialInfo.id,
-        credentialInfo.chain.join(","),
-        credentialInfo.saturated ? 1 : 0,
-        model,
-        requestedModel,
-        resolvedModel,
-        responseModel,
-        input.routeTrace?.version ?? 0,
-        input.routeTrace?.hopCount ?? 0,
-        input.routeTrace?.attemptCount ?? 0,
-        input.routeTrace?.truncated ? 1 : 0,
-        isStream ? 1 : 0,
-        normalizeCount(input.statusCode),
-        isSuccessStatus(input.statusCode, responseError) ? 1 : 0,
-        normalizeCount(input.durationMs),
-        inputTokens,
-        outputTokens,
-        reasoningTokens,
-        cacheReadTokens,
-        cacheWriteTokens,
-        totalTokens,
-        cost?.amountUsd ?? null,
-        input.pricing ? JSON.stringify(input.pricing) : "",
-        JSON.stringify(requestHeaders),
-        JSON.stringify(responseHeaders),
-        requestBody.text,
-        requestBody.encoding,
-        requestBody.contentType ?? "",
-        requestBody.sizeBytes,
-        requestBody.truncated ? 1 : 0,
-        requestBody.bodyRef ?? "",
-        responseBody.text,
-        responseBody.encoding,
-        responseBody.contentType ?? "",
-        responseBody.sizeBytes,
-        responseBody.truncated ? 1 : 0,
-        responseBody.bodyRef ?? "",
-        responseError ?? ""
+    const ownsBodyTransaction = !database.inTransaction;
+    if (ownsBodyTransaction) database.exec("BEGIN IMMEDIATE");
+    try {
+      const capturedRequestBody = bodyFromBuffer(
+        input.requestBody,
+        headerValue(requestHeaders, "content-type"),
+        { bodyDir: this.bodyDir, side: "request" }
       );
-      if (result.changes === 0) return;
-      inserted = true;
-      database.prepare(`
-        UPDATE request_logs
-        SET
-          gateway_status_code = ?,
-          gateway_ok = ?,
-          gateway_error = ?,
-          gateway_final_attempt = ?,
-          gateway_body_capture_policy = ?,
-          gateway_body_capture_max_bytes = ?
-        WHERE id = ?
-      `).run(
-        normalizeCount(input.statusCode),
-        isSuccessStatus(input.statusCode, responseError) ? 1 : 0,
-        responseError ?? "",
-        finalAttemptFromHeaders(responseHeaders, input.routeTrace?.attemptCount),
-        input.bodyCapturePolicy ?? (input.captureBody === false ? "none" : "all"),
-        normalizeCount(input.maxBodyBytes),
-        Number(result.lastInsertRowid)
+      const requestBody: RequestLogBody = {
+        ...capturedRequestBody,
+        sizeBytes: Math.max(capturedRequestBody.sizeBytes, normalizeCount(input.requestBodySizeBytes)),
+        truncated: capturedRequestBody.truncated || Boolean(input.requestBodyTruncated)
+      };
+      const responseBody = bodyFromText(
+        responseBodyText,
+        headerValue(responseHeaders, "content-type"),
+        Boolean(input.responseBodyTruncated),
+        input.responseBodySizeBytes,
+        undefined,
+        { bodyDir: this.bodyDir, side: "response" }
       );
-      if (input.routeTrace) {
-        insertRequestRouteTrace(
-          this.insertRouteTraceStatement ??= prepareRequestRouteTraceInsert(database),
-          Number(result.lastInsertRowid),
+      const isStream = inferRequestLogIsStream({
+        path: input.path,
+        requestBodyText: requestBody.encoding === "utf8" ? requestBody.text : undefined,
+        requestHeaders,
+        responseBodyContentType: responseBody.contentType,
+        responseHeaders,
+        url: input.url
+      });
+      const streamMetrics = resolveStoredStreamMetrics(input.streamMetrics, outputTokens, reasoningTokens);
+
+      const statement = this.insertRequestStatement ??= database.prepare(`
+        INSERT OR IGNORE INTO request_logs (
+          created_at,
+          completed_at,
+          request_id,
+          event_id,
+          client,
+          method,
+          path,
+          url,
+          provider,
+          credential_id,
+          credential_chain,
+          credential_saturated,
+          model,
+          requested_model,
+          resolved_model,
+          response_model,
+          route_trace_version,
+          route_hop_count,
+          route_attempt_count,
+          route_trace_truncated,
+          is_stream,
+          status_code,
+          ok,
+          duration_ms,
+          input_tokens,
+          output_tokens,
+          reasoning_tokens,
+          cache_read_tokens,
+          cache_write_tokens,
+          total_tokens,
+          cost_usd,
+          pricing_json,
+          request_headers,
+          response_headers,
+          request_body_text,
+          request_body_encoding,
+          request_body_content_type,
+          request_body_size_bytes,
+          request_body_truncated,
+          request_body_ref,
+          response_body_text,
+          response_body_encoding,
+          response_body_content_type,
+          response_body_size_bytes,
+          response_body_truncated,
+          response_body_ref,
+          stream_metrics_json,
+          error
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+
+      let inserted = false;
+      const insert = () => {
+        const result = statement.run(
+          input.startedAt,
+          input.completedAt ?? new Date().toISOString(),
           input.requestId ?? "",
-          input.routeTrace
+          input.eventId ?? "",
+          normalizeLabel(input.client, "unknown"),
+          input.method,
+          input.path,
+          input.url,
+          providerName,
+          credentialInfo.id,
+          credentialInfo.chain.join(","),
+          credentialInfo.saturated ? 1 : 0,
+          model,
+          requestedModel,
+          resolvedModel,
+          responseModel,
+          input.routeTrace?.version ?? 0,
+          input.routeTrace?.hopCount ?? 0,
+          input.routeTrace?.attemptCount ?? 0,
+          input.routeTrace?.truncated ? 1 : 0,
+          isStream ? 1 : 0,
+          normalizeCount(input.statusCode),
+          isSuccessStatus(input.statusCode, responseError) ? 1 : 0,
+          normalizeCount(input.durationMs),
+          inputTokens,
+          outputTokens,
+          reasoningTokens,
+          cacheReadTokens,
+          cacheWriteTokens,
+          totalTokens,
+          cost?.amountUsd ?? null,
+          input.pricing ? JSON.stringify(input.pricing) : "",
+          JSON.stringify(requestHeaders),
+          JSON.stringify(responseHeaders),
+          requestBody.text,
+          requestBody.encoding,
+          requestBody.contentType ?? "",
+          requestBody.sizeBytes,
+          requestBody.truncated ? 1 : 0,
+          requestBody.bodyRef ?? "",
+          responseBody.text,
+          responseBody.encoding,
+          responseBody.contentType ?? "",
+          responseBody.sizeBytes,
+          responseBody.truncated ? 1 : 0,
+          responseBody.bodyRef ?? "",
+          streamMetrics ? JSON.stringify(streamMetrics) : "",
+          responseError ?? ""
         );
+        if (result.changes === 0) return;
+        inserted = true;
+        database.prepare(`
+          UPDATE request_logs
+          SET
+            gateway_status_code = ?,
+            gateway_ok = ?,
+            gateway_error = ?,
+            gateway_final_attempt = ?,
+            gateway_body_capture_policy = ?,
+            gateway_body_capture_max_bytes = ?
+          WHERE id = ?
+        `).run(
+          normalizeCount(input.statusCode),
+          isSuccessStatus(input.statusCode, responseError) ? 1 : 0,
+          responseError ?? "",
+          finalAttemptFromHeaders(responseHeaders, input.routeTrace?.attemptCount),
+          input.bodyCapturePolicy ?? (input.captureBody === false ? "none" : "all"),
+          normalizeCount(input.maxBodyBytes),
+          Number(result.lastInsertRowid)
+        );
+        if (input.routeTrace) {
+          insertRequestRouteTrace(
+            this.insertRouteTraceStatement ??= prepareRequestRouteTraceInsert(database),
+            Number(result.lastInsertRowid),
+            input.requestId ?? "",
+            input.routeTrace
+          );
+        }
+      };
+      if (database.inTransaction) insert();
+      else database.transaction(insert)();
+      if (inserted) this.revision += 1;
+      if (ownsBodyTransaction) {
+        database.exec("COMMIT");
+        flushRequestLogBodyDeletes(database, this.bodyDir);
       }
-    };
-    if (database.inTransaction) insert();
-    else database.transaction(insert)();
-    if (inserted) this.revision += 1;
+    } catch (error) {
+      if (ownsBodyTransaction && database.inTransaction) database.exec("ROLLBACK");
+      if (ownsBodyTransaction) flushRequestLogBodyDeletes(database, this.bodyDir);
+      throw error;
+    }
   }
 
   async updateFromRawTrace(rawInput: RequestLogRawTraceUpdateInput): Promise<boolean> {
@@ -832,7 +895,7 @@ export class RequestLogStore {
       finalSuccessful
     );
     if (captureResolution.bodiesSuppressed) {
-      deleteRequestLogBodyRefs(this.bodyDir, bodyRefsFromRawTraceInput(rawInput));
+      deleteRequestLogBodyRefs(database, this.bodyDir, bodyRefsFromRawTraceInput(rawInput));
     }
     const input = captureResolution.input;
     const existingUsageContext = readRequestLogUsageContext(database, requestId);
@@ -892,9 +955,13 @@ export class RequestLogStore {
     if (mergedRequestHeaders) {
       pushValue("request_headers", JSON.stringify(mergedRequestHeaders));
     }
-    if (responseHeaders) {
-      pushValue("response_headers", JSON.stringify(responseHeaders));
-    }
+    // The gateway already wrote the authoritative merged response headers
+    // (including x-ccr-fallback-attempts, which powers the R{n} retry badge)
+    // when it inserted this row. Raw-trace only refines rows that already exist
+    // (guarded above), so writing response_headers here would clobber those
+    // gateway headers — and an empty upstream header set would wipe them to "{}".
+    // Keep the incoming set for usage/billing extraction below, but do not
+    // persist it to the response_headers column.
     if (input.responseBodyText !== undefined || responseHeaders) {
       const bodyUsage = input.responseBodyText === undefined
         ? undefined
@@ -978,48 +1045,71 @@ export class RequestLogStore {
         url
       }) ? 1 : 0);
     }
-    const shouldApplyRequestBody = input.requestBodyText !== undefined ||
-      Boolean(input.requestBodyRef && (!input.requestBodyTruncated || !existingOutcome.hasRequestBody));
-    if (shouldApplyRequestBody && (
-      captureResolution.bodiesSuppressed || Boolean(input.requestBodyRef) || (input.requestBodyText?.length ?? 0) > 0 || !existingOutcome.hasRequestBody
-    )) {
-      const requestBody = bodyFromText(
-        input.requestBodyText ?? "",
-        input.requestBodyContentType ?? headerValue(mergedRequestHeaders ?? {}, "content-type"),
-        Boolean(input.requestBodyTruncated),
-        input.requestBodySizeBytes,
-        rawTraceHardMaxBodyBytes,
-        { bodyDir: this.bodyDir, bodyRef: input.requestBodyRef, side: "request" }
-      );
-      pushBodyValues(sets, params, "request", requestBody);
-    }
-    const shouldApplyResponseBody = input.responseBodyText !== undefined ||
-      Boolean(input.responseBodyRef && (!input.responseBodyTruncated || !existingOutcome.hasResponseBody));
-    if (shouldApplyResponseBody && (
-      captureResolution.bodiesSuppressed || Boolean(input.responseBodyRef) || (input.responseBodyText?.length ?? 0) > 0 || !existingOutcome.hasResponseBody
-    )) {
-      const responseBody = bodyFromText(
-        input.responseBodyText ?? "",
-        responseBodyContentType,
-        Boolean(input.responseBodyTruncated),
-        input.responseBodySizeBytes,
-        rawTraceHardMaxBodyBytes,
-        { bodyDir: this.bodyDir, bodyRef: input.responseBodyRef, side: "response" }
-      );
-      pushBodyValues(sets, params, "response", responseBody);
-    }
-
-    const update = () => {
-      if (sets.length > 0) {
-        database.prepare(`UPDATE request_logs SET ${sets.join(", ")} WHERE request_id = ?`).run(...params, requestId);
+    const ownsBodyTransaction = !database.inTransaction;
+    if (ownsBodyTransaction) database.exec("BEGIN IMMEDIATE");
+    try {
+      const shouldApplyRequestBody = input.requestBodyText !== undefined ||
+        Boolean(input.requestBodyRef && (!input.requestBodyTruncated || !existingOutcome.hasRequestBody));
+      if (shouldApplyRequestBody && (
+        captureResolution.bodiesSuppressed || Boolean(input.requestBodyRef) || (input.requestBodyText?.length ?? 0) > 0 || !existingOutcome.hasRequestBody
+      )) {
+        const requestBody = bodyFromText(
+          input.requestBodyText ?? "",
+          input.requestBodyContentType ?? headerValue(mergedRequestHeaders ?? {}, "content-type"),
+          Boolean(input.requestBodyTruncated),
+          input.requestBodySizeBytes,
+          rawTraceHardMaxBodyBytes,
+          { bodyDir: this.bodyDir, bodyRef: input.requestBodyRef, side: "request" }
+        );
+        pushBodyValues(sets, params, "request", requestBody);
       }
-    };
-    if (database.inTransaction) update();
-    else database.transaction(update)();
-    if (sets.length > 0) {
-      this.revision += 1;
+      const preserveExistingResponseBody = shouldPreserveExistingResponseBodyForRawTrace(
+        existingOutcome,
+        input,
+        responseHeaders,
+        responseBodyContentType,
+        sseError
+      );
+      const shouldApplyResponseBody = !preserveExistingResponseBody && (
+        input.responseBodyText !== undefined ||
+        Boolean(input.responseBodyRef && (!input.responseBodyTruncated || !existingOutcome.hasResponseBody))
+      );
+      if (shouldApplyResponseBody && (
+        captureResolution.bodiesSuppressed || Boolean(input.responseBodyRef) || (input.responseBodyText?.length ?? 0) > 0 || !existingOutcome.hasResponseBody
+      )) {
+        const responseBody = bodyFromText(
+          input.responseBodyText ?? "",
+          responseBodyContentType,
+          Boolean(input.responseBodyTruncated),
+          input.responseBodySizeBytes,
+          rawTraceHardMaxBodyBytes,
+          { bodyDir: this.bodyDir, bodyRef: input.responseBodyRef, side: "response" }
+        );
+        pushBodyValues(sets, params, "response", responseBody);
+      } else if (preserveExistingResponseBody && input.responseBodyRef) {
+        deleteRequestLogBodyRefs(database, this.bodyDir, [input.responseBodyRef]);
+      }
+
+      const update = () => {
+        if (sets.length > 0) {
+          database.prepare(`UPDATE request_logs SET ${sets.join(", ")} WHERE request_id = ?`).run(...params, requestId);
+        }
+      };
+      if (database.inTransaction) update();
+      else database.transaction(update)();
+      if (sets.length > 0) {
+        this.revision += 1;
+      }
+      if (ownsBodyTransaction) {
+        database.exec("COMMIT");
+        flushRequestLogBodyDeletes(database, this.bodyDir);
+      }
+      return true;
+    } catch (error) {
+      if (ownsBodyTransaction && database.inTransaction) database.exec("ROLLBACK");
+      if (ownsBodyTransaction) flushRequestLogBodyDeletes(database, this.bodyDir);
+      throw error;
     }
-    return true;
   }
 
   async list(filter: RequestLogListFilter = {}): Promise<RequestLogPage> {
@@ -1060,6 +1150,7 @@ export class RequestLogStore {
             status_code,
             ok,
             duration_ms,
+            stream_metrics_json,
             input_tokens,
             output_tokens,
             reasoning_tokens,
@@ -1408,6 +1499,7 @@ export class RequestLogStore {
         response_body_size_bytes INTEGER NOT NULL DEFAULT 0,
         response_body_truncated INTEGER NOT NULL DEFAULT 0,
         response_body_ref TEXT NOT NULL DEFAULT '',
+        stream_metrics_json TEXT NOT NULL DEFAULT '',
         error TEXT NOT NULL DEFAULT ''
       );
 
@@ -1476,6 +1568,10 @@ export class RequestLogStore {
   }
 
   private pruneOldRequestLogs(database: SqlDatabase): void {
+    // Cleanup must never unlink a reference whose row could be restored by an
+    // enclosing write batch rollback. Run retention before opening that batch.
+    if (database.inTransaction) return;
+    database.transaction(() => this.sweepOrphanBodies(database)).immediate();
     const now = new Date();
     const dayKey = formatLocalDayKey(now);
     if (this.lastRetentionCleanupDay === dayKey) {
@@ -1498,24 +1594,49 @@ export class RequestLogStore {
       return;
     }
 
-    const refs = queryRows(
-      database,
-      `
-        SELECT request_body_ref, response_body_ref
-        FROM request_logs
-        WHERE source_usage_id IS NULL AND created_at < ?
-      `,
-      [cutoff]
-    ).flatMap((row) => [
-      normalizeFilterValue(String(row.request_body_ref ?? "")),
-      normalizeFilterValue(String(row.response_body_ref ?? ""))
-    ]).filter((value): value is string => Boolean(value));
-
-    database.prepare(
-      "DELETE FROM request_logs WHERE source_usage_id IS NULL AND created_at < ?",
-    ).run(cutoff);
-    deleteRequestLogBodyRefs(this.bodyDir, refs);
+    while (true) {
+      const removed = database.transaction(() => {
+        const rows = queryRows(database, `SELECT id, request_body_ref, response_body_ref FROM request_logs
+          WHERE source_usage_id IS NULL AND created_at < ? LIMIT 128`, [cutoff]);
+        const remove = database.prepare("DELETE FROM request_logs WHERE id = ?");
+        for (const row of rows) remove.run(row.id);
+        deleteRequestLogBodyRefs(database, this.bodyDir, rows.flatMap((row) =>
+          [String(row.request_body_ref ?? ""), String(row.response_body_ref ?? "")]).filter(Boolean));
+        return rows.length;
+      }).immediate();
+      flushRequestLogBodyDeletes(database, this.bodyDir);
+      if (removed === 0) break;
+    }
     this.lastRetentionCleanupDay = dayKey;
+  }
+
+  private sweepOrphanBodies(database: SqlDatabase): void {
+    const now = Date.now();
+    if (!this.bodySweep) {
+      if (now - this.bodySweepCompletedAt < 60 * 60 * 1000) return;
+      this.bodySweep = requestLogBodyFiles(this.bodyDir);
+    }
+    const refs: string[] = [];
+    for (let index = 0; index < 256; index += 1) {
+      let next: IteratorResult<string>;
+      try { next = this.bodySweep.next(); } catch {
+        this.bodySweep = undefined;
+        this.bodySweepCompletedAt = now;
+        break;
+      }
+      if (next.done) {
+        this.bodySweep = undefined;
+        this.bodySweepCompletedAt = now;
+        break;
+      }
+      const filePath = next.value;
+      try {
+        if (statSync(filePath).mtimeMs > now - 60 * 60 * 1000) continue;
+        const ref = basename(filePath);
+        refs.push(ref);
+      } catch { /* Entries can disappear while a previous cleanup completes. */ }
+    }
+    deleteUnreferencedBodyRefs(database, this.bodyDir, refs);
   }
 
   private storePendingRawTraceUpdate(database: SqlDatabase, input: RequestLogRawTraceUpdateInput): void {
@@ -1590,6 +1711,160 @@ export class RequestLogStore {
     }
     return next;
   }
+}
+
+function standaloneRecordInputFromRawTrace(
+  input: RequestLogRawTraceUpdateInput,
+  rawTraceFiles?: RequestLogRawTraceFiles
+): RequestLogRecordInput {
+  const now = new Date().toISOString();
+  const bodyCapturePolicy = input.bodyCapturePolicy === "errors" || input.bodyCapturePolicy === "none"
+    ? input.bodyCapturePolicy
+    : "all";
+  const maxBodyBytes = resolveStandaloneRawTraceBodyLimit(rawTraceFiles?.maxBodyBytes);
+  const requestHeaders = headersToRecord(input.requestHeaders);
+  const responseHeaders = headersToRecord(input.responseHeaders) as Record<string, string | string[]>;
+  const responseContentType = input.responseBodyContentType ?? headerValue(responseHeaders, "content-type");
+  const responseBodyForOutcome = rawTraceBodyText(input.responseBodyText, rawTraceFiles?.responseBody, maxRequestLogBodyBytes);
+  const statusCode = normalizeCount(input.statusCode);
+  const rawFailure = (statusCode > 0 && (statusCode < 200 || statusCode >= 400)) ||
+    Boolean(detectSseError(responseBodyForOutcome, responseContentType));
+  const captureBody = bodyCapturePolicy === "all" || (bodyCapturePolicy === "errors" && rawFailure);
+  const requestBody = captureBody
+    ? rawTraceBodyBuffer(input.requestBodyText, rawTraceFiles?.requestBody, maxBodyBytes)
+    : suppressedRawTraceBody(input.requestBodySizeBytes, input.requestBodyTruncated);
+  const responseBody = captureBody
+    ? rawTraceBodyTextCapture(input.responseBodyText, rawTraceFiles?.responseBody, maxBodyBytes)
+    : suppressedRawTraceBody(input.responseBodySizeBytes, input.responseBodyTruncated);
+  const completedAt = normalizeFilterValue(input.completedAt) ??
+    normalizeFilterValue(input.bundleCapturedAt) ??
+    now;
+  const durationMs = normalizeCount(input.durationMs);
+  const startedAt = normalizeFilterValue(input.startedAt) ??
+    startedAtFromCompletedAt(completedAt, durationMs);
+  const client = normalizeFilterValue(input.client) ?? inferGatewayClient(undefined, requestHeaders);
+
+  return {
+    bodyCapturePolicy,
+    captureBody,
+    ...(client ? { client } : {}),
+    completedAt,
+    durationMs,
+    ...(input.bundleId ? { eventId: `raw-trace:${input.bundleId}` } : {}),
+    fallbackModel: input.model,
+    maxBodyBytes,
+    method: input.method ?? "POST",
+    model: input.model,
+    path: input.path ?? pathFromUrl(input.url) ?? "/",
+    providerName: input.provider,
+    pricing: input.pricing,
+    requestBody: requestBody.buffer,
+    requestBodySizeBytes: requestBody.sizeBytes,
+    requestBodyTruncated: requestBody.truncated,
+    requestHeaders,
+    requestId: input.requestId,
+    responseBodySizeBytes: responseBody.sizeBytes,
+    responseBodyText: responseBody.text,
+    responseBodyTruncated: responseBody.truncated,
+    responseHeaders,
+    startedAt,
+    statusCode,
+    url: input.url ?? input.path ?? "/"
+  };
+}
+
+function startedAtFromCompletedAt(completedAt: string, durationMs: number): string {
+  const completedAtMs = Date.parse(completedAt);
+  if (!Number.isFinite(completedAtMs)) {
+    return completedAt;
+  }
+  return new Date(Math.max(0, completedAtMs - Math.max(0, durationMs))).toISOString();
+}
+
+function resolveStandaloneRawTraceBodyLimit(value: number | undefined): number {
+  if (value === undefined) {
+    return maxRequestLogBodyBytes;
+  }
+  const normalized = normalizeCount(value);
+  return normalized > 0 ? Math.min(normalized, maxRequestLogBodyBytes) : 0;
+}
+
+function rawTraceBodyBuffer(
+  text: string | undefined,
+  file: RequestLogRawTraceFile | undefined,
+  maxBytes: number
+): { buffer: Buffer; sizeBytes?: number; truncated?: boolean } {
+  if (maxBytes <= 0) {
+    return suppressedRawTraceBody(file?.sizeBytes, file?.truncated);
+  }
+  if (text !== undefined) {
+    const buffer = Buffer.from(text);
+    const data = buffer.byteLength > maxBytes ? buffer.subarray(0, maxBytes) : buffer;
+    return {
+      buffer: data,
+      sizeBytes: Math.max(buffer.byteLength, normalizeCount(file?.sizeBytes)),
+      truncated: Boolean(file?.truncated) || data.byteLength < buffer.byteLength
+    };
+  }
+  if (!file) {
+    return { buffer: Buffer.alloc(0), sizeBytes: 0, truncated: false };
+  }
+  try {
+    const buffer = readFileSync(file.filePath);
+    return {
+      buffer: buffer.byteLength > maxBytes ? buffer.subarray(0, maxBytes) : buffer,
+      sizeBytes: Math.max(buffer.byteLength, normalizeCount(file.sizeBytes)),
+      truncated: Boolean(file.truncated) || buffer.byteLength > maxBytes
+    };
+  } catch {
+    return suppressedRawTraceBody(file.sizeBytes, true);
+  }
+}
+
+function rawTraceBodyTextCapture(
+  text: string | undefined,
+  file: RequestLogRawTraceFile | undefined,
+  maxBytes: number
+): { text: string; sizeBytes?: number; truncated?: boolean } {
+  const buffer = rawTraceBodyBuffer(text, file, maxBytes);
+  return {
+    sizeBytes: buffer.sizeBytes,
+    text: new StringDecoder("utf8").write(buffer.buffer),
+    truncated: buffer.truncated
+  };
+}
+
+function rawTraceBodyText(
+  text: string | undefined,
+  file: RequestLogRawTraceFile | undefined,
+  maxBytes: number
+): string {
+  if (text !== undefined) {
+    const buffer = Buffer.from(text);
+    return new StringDecoder("utf8").write(buffer.byteLength > maxBytes ? buffer.subarray(0, maxBytes) : buffer);
+  }
+  if (!file || maxBytes <= 0 || !isTextLikeContentType(file.contentType)) {
+    return "";
+  }
+  try {
+    const buffer = readFileSync(file.filePath);
+    return new StringDecoder("utf8").write(buffer.byteLength > maxBytes ? buffer.subarray(0, maxBytes) : buffer);
+  } catch {
+    return "";
+  }
+}
+
+function suppressedRawTraceBody(
+  sizeBytes: number | undefined,
+  truncated: boolean | undefined
+): { buffer: Buffer; sizeBytes?: number; text: string; truncated?: boolean } {
+  const size = normalizeCount(sizeBytes);
+  return {
+    buffer: Buffer.alloc(0),
+    sizeBytes: size,
+    text: "",
+    truncated: Boolean(truncated) || size > 0
+  };
 }
 
 export const requestLogStore = new RequestLogStore(REQUEST_LOGS_DB_FILE);
@@ -3300,7 +3575,7 @@ function buildAgentRouteRows(requests: AnalyzedAgentRequest[]): AgentObservabili
 
 function buildAgentErrorRows(requests: AnalyzedAgentRequest[]): AgentObservabilityErrorRow[] {
   return requests
-    .filter((request) => !request.ok || Boolean(request.error))
+    .filter((request) => requestLogOutcome(request) === "error")
     .slice(-100)
     .reverse()
     .map((request) => ({
@@ -3816,7 +4091,8 @@ function buildAgentAnalysisTotals(requests: AnalyzedAgentRequest[]): AgentAnalys
   const costUsd = sum(requests, (request) => request.costUsd ?? 0);
   const totalTokens = sum(requests, agentAnalysisTotalTokenCount);
   const promptTokens = sum(requests, agentAnalysisPromptTokenCount);
-  const successfulRequests = requests.filter((request) => request.ok).length;
+  const successfulRequests = requests.filter((request) => requestLogOutcome(request) === "completed").length;
+  const errorCount = requests.filter((request) => requestLogOutcome(request) === "error").length;
   const sessionCount = new Set(requests.map((request) => `${request.agent}:${request.sessionId}`)).size;
   const durations = requests.map((request) => request.durationMs).sort((a, b) => a - b);
 
@@ -3827,7 +4103,7 @@ function buildAgentAnalysisTotals(requests: AnalyzedAgentRequest[]): AgentAnalys
     cacheTokens,
     cacheWriteTokens,
     costUsd,
-    errorCount: requests.length - successfulRequests,
+    errorCount,
     inputTokens,
     maxConcurrentRequests: maxConcurrentRequests(requests),
     maxDurationMs: durations.at(-1) ?? 0,
@@ -3838,7 +4114,7 @@ function buildAgentAnalysisTotals(requests: AnalyzedAgentRequest[]): AgentAnalys
     requestCount: requests.length,
     sessionCount,
     subagentCallCount: requests.filter((request) => Boolean(request.subagentModel)).length,
-    successRate: successfulRequests / requests.length,
+    successRate: ratio(successfulRequests, successfulRequests + errorCount),
     toolCallCount: sum(requests, (request) => request.toolCallCount),
     totalTokens
   };
@@ -4186,35 +4462,31 @@ function parseDateMs(value: string): number {
 }
 
 function migrateRequestLogModelSummaries(database: SqlDatabase): void {
-  const rows = queryRows(database, `
-    SELECT
-      rowid AS id,
-      model,
-      path,
-      request_body_text,
-      response_body_text
-    FROM request_logs
+  const read = database.prepare(`
+    SELECT rowid AS id, model, path, request_body_text, response_body_text
+    FROM request_logs WHERE rowid = ?
   `);
-  if (rows.length === 0) {
-    return;
-  }
-
   const update = database.prepare(`
     UPDATE request_logs
     SET requested_model = ?, resolved_model = ?, response_model = ?
     WHERE rowid = ?
   `);
-  database.transaction(() => {
-    for (const row of rows) {
-      const requestedModel = requestLogRequestedModel(
-        String(row.request_body_text ?? ""),
-        String(row.path ?? "")
-      ) ?? "";
-      const resolvedModel = normalizeFilterValue(String(row.model ?? "")) ?? "";
-      const responseModel = requestLogResponseModel(String(row.response_body_text ?? "")) ?? "";
-      update.run(requestedModel, resolvedModel, responseModel, normalizeCount(row.id));
-    }
-  })();
+  let afterId = 0;
+  while (true) {
+    // Fetch only a bounded page of IDs. Retain at most one pair of bodies.
+    const ids = queryRows(database, "SELECT rowid AS id FROM request_logs WHERE rowid > ? ORDER BY rowid LIMIT 128", [afterId]);
+    if (ids.length === 0) break;
+    database.transaction(() => {
+      for (const { id } of ids) {
+        const row = read.get(id) as Record<string, SqlValue>;
+        const requestedModel = requestLogRequestedModel(String(row.request_body_text ?? ""), String(row.path ?? "")) ?? "";
+        const resolvedModel = normalizeFilterValue(String(row.model ?? "")) ?? "";
+        const responseModel = requestLogResponseModel(String(row.response_body_text ?? "")) ?? "";
+        update.run(requestedModel, resolvedModel, responseModel, id);
+      }
+    })();
+    afterId = Number(ids[ids.length - 1].id);
+  }
 }
 
 function ensureRequestLogSchema(database: SqlDatabase): void {
@@ -4286,6 +4558,7 @@ function ensureRequestLogSchema(database: SqlDatabase): void {
   addColumn("response_body_size_bytes", "INTEGER NOT NULL DEFAULT 0");
   addColumn("response_body_truncated", "INTEGER NOT NULL DEFAULT 0");
   addColumn("response_body_ref", "TEXT NOT NULL DEFAULT ''");
+  addColumn("stream_metrics_json", "TEXT NOT NULL DEFAULT ''");
   addColumn("error", "TEXT NOT NULL DEFAULT ''");
 
   if (needsModelSummaryMigration) {
@@ -4299,6 +4572,8 @@ function ensureRequestLogSchema(database: SqlDatabase): void {
   database.exec("CREATE INDEX IF NOT EXISTS request_logs_created_at_idx ON request_logs(created_at)");
   database.exec("CREATE INDEX IF NOT EXISTS request_logs_credential_id_idx ON request_logs(credential_id)");
   database.exec("CREATE INDEX IF NOT EXISTS request_logs_model_idx ON request_logs(model)");
+  database.exec("CREATE INDEX IF NOT EXISTS request_logs_request_body_ref_idx ON request_logs(request_body_ref)");
+  database.exec("CREATE INDEX IF NOT EXISTS request_logs_response_body_ref_idx ON request_logs(response_body_ref)");
   database.exec("CREATE INDEX IF NOT EXISTS request_logs_provider_idx ON request_logs(provider)");
   database.exec("CREATE INDEX IF NOT EXISTS request_logs_request_id_idx ON request_logs(request_id)");
   database.exec("CREATE INDEX IF NOT EXISTS request_logs_source_usage_id_idx ON request_logs(source_usage_id)");
@@ -4485,19 +4760,19 @@ function ensurePendingRawTraceUpdateSchema(database: SqlDatabase): void {
   prunePendingRawTraceUpdates(database, Date.now());
 }
 
+// Every non-streaming request body contains `"stream":false`, so the candidate
+// rows for this repair include every request logged since the last retention
+// prune, bodies and all. Reading them as one result set can exceed the worker
+// heap before that prune gets a chance to run, which is why the two workers
+// respawn forever (issue #1898). Collect the row ids first and read one row at
+// a time instead: better-sqlite3 rejects writes while a statement is still
+// iterating this connection, so the ids loop must close before the updates.
 function backfillRequestLogStreamFlags(database: SqlDatabase): void {
-  const rows = queryRows(
+  const ids: number[] = [];
+  for (const row of iterateRows(
     database,
       `
-        SELECT
-          rowid AS id,
-          path,
-          url,
-          request_headers,
-          response_headers,
-          request_body_text,
-          request_body_encoding,
-          response_body_content_type
+        SELECT rowid AS id
         FROM request_logs
         WHERE source_usage_id IS NULL
           AND is_stream = 0
@@ -4509,13 +4784,32 @@ function backfillRequestLogStreamFlags(database: SqlDatabase): void {
             response_body_content_type LIKE '%event-stream%'
           )
       `
-  );
-  if (rows.length === 0) {
+  )) {
+    ids.push(normalizeCount(row.id));
+  }
+  if (ids.length === 0) {
     return;
   }
 
+  const readRow = database.prepare(`
+    SELECT
+      rowid AS id,
+      path,
+      url,
+      request_headers,
+      response_headers,
+      request_body_text,
+      request_body_encoding,
+      response_body_content_type
+    FROM request_logs
+    WHERE rowid = ?
+  `);
   const statement = database.prepare("UPDATE request_logs SET is_stream = 1 WHERE rowid = ?");
-  for (const row of rows) {
+  for (const id of ids) {
+    const row = readRow.get(id) as Record<string, SqlValue> | undefined;
+    if (!row) {
+      continue;
+    }
     const requestBodyText = String(row.request_body_encoding ?? "utf8") === "utf8"
       ? String(row.request_body_text ?? "")
       : undefined;
@@ -4528,7 +4822,7 @@ function backfillRequestLogStreamFlags(database: SqlDatabase): void {
       url: String(row.url ?? "")
     });
     if (isStream) {
-      statement.run(normalizeCount(row.id));
+      statement.run(id);
     }
   }
 }
@@ -4603,7 +4897,7 @@ function buildLogWhereClause(filter: RequestLogListFilter): { params: SqlValue[]
   if (status === "success") {
     where.push("ok = 1");
   } else if (status === "error") {
-    where.push("ok = 0");
+    where.push("ok = 0 AND (status_code > 0 OR error <> '')");
   }
   if (model) {
     where.push("model = ?");
@@ -4863,6 +5157,7 @@ function readRequestLogById(database: SqlDatabase, id: number): StoredRequestLog
         status_code,
         ok,
         duration_ms,
+        stream_metrics_json,
         input_tokens,
         output_tokens,
         reasoning_tokens,
@@ -4896,6 +5191,12 @@ function readRequestLogById(database: SqlDatabase, id: number): StoredRequestLog
 
 function toRequestLogEntry(row: Record<string, SqlValue>): StoredRequestLogEntry {
   const costUsd = asFloat(row.cost_usd);
+  const outputTokens = normalizeCount(row.output_tokens);
+  const streamMetrics = parseStoredStreamMetrics(row.stream_metrics_json);
+  const outputTokensPerSecond = streamMetrics?.sampleStatus === "complete" &&
+    streamMetrics.activeOutputMs !== undefined && streamMetrics.activeOutputMs > 0 && outputTokens >= 2
+    ? Math.round(((outputTokens - 1) * 1_000 / streamMetrics.activeOutputMs) * 10) / 10
+    : undefined;
   const requestBody = bodyFromRow(row, "request") ?? emptyBody();
   const responseBody = bodyFromRow(row, "response");
   const requestHeaders = parseHeaderJson(row.request_headers);
@@ -4909,6 +5210,7 @@ function toRequestLogEntry(row: Record<string, SqlValue>): StoredRequestLogEntry
     url: String(row.url ?? "")
   });
   return {
+    ...(streamMetrics?.activeOutputMs !== undefined ? { activeOutputMs: streamMetrics.activeOutputMs } : {}),
     cacheReadTokens: normalizeCount(row.cache_read_tokens),
     cacheWriteTokens: normalizeCount(row.cache_write_tokens),
     client: normalizeLabel(String(row.client ?? ""), "unknown"),
@@ -4923,13 +5225,17 @@ function toRequestLogEntry(row: Record<string, SqlValue>): StoredRequestLogEntry
     id: normalizeCount(row.id),
     inputTokens: normalizeCount(row.input_tokens),
     isStream,
+    ...(streamMetrics?.maxInterEventGapMs !== undefined ? { maxInterEventGapMs: streamMetrics.maxInterEventGapMs } : {}),
     method: String(row.method ?? ""),
     model: normalizeLabel(String(row.model ?? ""), "unknown"),
     ok: normalizeCount(row.ok) === 1,
-    outputTokens: normalizeCount(row.output_tokens),
+    outputTokens,
+    ...(outputTokensPerSecond !== undefined ? { outputTokensPerSecond } : {}),
     path: normalizeLabel(String(row.path ?? ""), "/"),
+    ...(streamMetrics?.p95InterEventGapMs !== undefined ? { p95InterEventGapMs: streamMetrics.p95InterEventGapMs } : {}),
     provider: normalizeLabel(String(row.provider ?? ""), "unknown"),
     reasoningTokens: normalizeCount(row.reasoning_tokens),
+    ...(streamMetrics?.responseHeadersMs !== undefined ? { responseHeadersMs: streamMetrics.responseHeadersMs } : {}),
     requestedModel: normalizeLabel(String(row.requested_model ?? ""), ""),
     requestBody,
     requestHeaders,
@@ -4943,9 +5249,78 @@ function toRequestLogEntry(row: Record<string, SqlValue>): StoredRequestLogEntry
     responseHeaders,
     responseModel: normalizeLabel(String(row.response_model ?? ""), ""),
     statusCode: normalizeCount(row.status_code),
+    ...(streamMetrics ? { streamSpeedSampleStatus: streamMetrics.sampleStatus } : {}),
+    ...(streamMetrics?.tailMs !== undefined ? { tailMs: streamMetrics.tailMs } : {}),
+    ...(streamMetrics?.timeToFirstSignalMs !== undefined ? { timeToFirstSignalMs: streamMetrics.timeToFirstSignalMs } : {}),
+    ...(streamMetrics?.timeToFirstTextMs !== undefined ? { timeToFirstTextMs: streamMetrics.timeToFirstTextMs } : {}),
     totalTokens: normalizeCount(row.total_tokens),
+    ...(streamMetrics?.upstreamTimeToFirstSignalMs !== undefined
+      ? { upstreamTimeToFirstSignalMs: streamMetrics.upstreamTimeToFirstSignalMs }
+      : {}),
     url: String(row.url ?? "")
   };
+}
+
+function resolveStoredStreamMetrics(
+  metrics: RequestStreamMetrics | undefined,
+  outputTokens: number,
+  reasoningTokens: number
+): RequestStreamMetrics | undefined {
+  if (!metrics) {
+    return undefined;
+  }
+  let sampleStatus = metrics.sampleStatus;
+  if (sampleStatus === "complete") {
+    if (outputTokens === 0) {
+      sampleStatus = "usage_missing";
+    } else if (outputTokens < 2) {
+      sampleStatus = "insufficient_tokens";
+    } else if (reasoningTokens > 0 && !metrics.reasoningObserved) {
+      sampleStatus = "hidden_reasoning";
+    } else if (metrics.activeOutputMs === undefined || metrics.activeOutputMs <= 0) {
+      sampleStatus = "batched_output";
+    }
+  }
+  return { ...metrics, sampleStatus };
+}
+
+function parseStoredStreamMetrics(value: SqlValue): RequestStreamMetrics | undefined {
+  if (typeof value !== "string" || !value.trim()) {
+    return undefined;
+  }
+  const parsed = parseJson(value);
+  if (!isRecord(parsed) || !isStreamSpeedSampleStatus(parsed.sampleStatus)) {
+    return undefined;
+  }
+  return {
+    ...optionalStreamMetricNumber("activeOutputMs", parsed.activeOutputMs),
+    estimatedOutputTokens: normalizeCount(parsed.estimatedOutputTokens),
+    ...optionalStreamMetricNumber("maxInterEventGapMs", parsed.maxInterEventGapMs),
+    ...optionalStreamMetricNumber("p95InterEventGapMs", parsed.p95InterEventGapMs),
+    reasoningObserved: parsed.reasoningObserved === true,
+    ...optionalStreamMetricNumber("responseHeadersMs", parsed.responseHeadersMs),
+    sampleStatus: parsed.sampleStatus,
+    ...optionalStreamMetricNumber("tailMs", parsed.tailMs),
+    textObserved: parsed.textObserved === true,
+    ...optionalStreamMetricNumber("timeToFirstSignalMs", parsed.timeToFirstSignalMs),
+    ...optionalStreamMetricNumber("timeToFirstTextMs", parsed.timeToFirstTextMs),
+    toolObserved: parsed.toolObserved === true,
+    ...optionalStreamMetricNumber("upstreamTimeToFirstSignalMs", parsed.upstreamTimeToFirstSignalMs)
+  };
+}
+
+function optionalStreamMetricNumber<Key extends keyof RequestStreamMetrics>(
+  key: Key,
+  value: unknown
+): Partial<Pick<RequestStreamMetrics, Key>> {
+  const number = asNumber(value);
+  return number === undefined ? {} : { [key]: number } as Partial<Pick<RequestStreamMetrics, Key>>;
+}
+
+function isStreamSpeedSampleStatus(value: unknown): value is StreamSpeedSampleStatus {
+  return value === "complete" || value === "partial" || value === "usage_missing" ||
+    value === "insufficient_tokens" || value === "unsupported_protocol" ||
+    value === "hidden_reasoning" || value === "batched_output";
 }
 
 function bodyFromRow(row: Record<string, SqlValue>, prefix: "request" | "response"): RequestLogBody | undefined {
@@ -5346,11 +5721,65 @@ function normalizeBodyRef(value: string | undefined): string | undefined {
   return normalized;
 }
 
-function deleteRequestLogBodyRefs(bodyDir: string, refs: string[]): void {
+function* requestLogBodyFiles(bodyDir: string): Generator<string> {
+  if (!existsSync(bodyDir)) return;
+  const root = opendirSync(bodyDir);
+  try {
+    let shard;
+    while ((shard = root.readSync())) {
+      if (!shard.isDirectory() || !/^[A-Za-z0-9._-]{2}$/.test(shard.name)) continue;
+      const dir = opendirSync(join(bodyDir, shard.name));
+      try {
+        let entry;
+        while ((entry = dir.readSync())) {
+          if (entry.isFile() && normalizeBodyRef(entry.name) && entry.name.startsWith(shard.name)) {
+            yield join(bodyDir, shard.name, entry.name);
+          }
+        }
+      } finally { dir.closeSync(); }
+    }
+  } finally { root.closeSync(); }
+}
+
+function requestLogBodyIsReferenced(database: SqlDatabase, ref: string, pendingRefs: Set<string>): boolean {
+  if (database.prepare("SELECT 1 FROM request_logs WHERE request_body_ref = ? OR response_body_ref = ? LIMIT 1").get(ref, ref)) return true;
+  return pendingRefs.has(ref);
+}
+
+const pendingBodyDeletes = new WeakMap<SqlDatabase, Set<string>>();
+
+function deleteRequestLogBodyRefs(database: SqlDatabase, bodyDir: string, refs: string[]): void {
+  if (database.inTransaction) {
+    const pending = pendingBodyDeletes.get(database) ?? new Set<string>();
+    for (const ref of refs) pending.add(ref);
+    pendingBodyDeletes.set(database, pending);
+    return;
+  }
+  database.transaction(() => deleteUnreferencedBodyRefs(database, bodyDir, refs)).immediate();
+}
+
+function flushRequestLogBodyDeletes(database: SqlDatabase, bodyDir: string): void {
+  if (database.inTransaction) return;
+  const refs = pendingBodyDeletes.get(database);
+  pendingBodyDeletes.delete(database);
+  if (!refs?.size) return;
+  try {
+    // Both a successful commit and a rollback are safe: recheck the surviving
+    // references under the same lock that writers use to publish body files.
+    database.transaction(() => deleteUnreferencedBodyRefs(database, bodyDir, [...refs])).immediate();
+  } catch { /* The periodic sweep retries orphan files if cleanup cannot lock. */ }
+}
+
+function deleteUnreferencedBodyRefs(database: SqlDatabase, bodyDir: string, refs: string[]): void {
+  if (refs.length === 0) return;
+  // The pending table is capped at 200 entries / 8 MiB. Read it once per batch,
+  // rather than re-parsing all pending bodies for each filesystem entry.
+  const pendingRefs = new Set(bodyRefsFromPendingRawTraceRows(
+    queryRows(database, "SELECT update_json FROM request_log_pending_updates")));
   for (const ref of refs) {
     const filePath = requestLogBodyPath(bodyDir, ref);
-    if (!filePath) continue;
-    rmSync(filePath, { force: true });
+    if (!filePath || requestLogBodyIsReferenced(database, ref, pendingRefs)) continue;
+    try { rmSync(filePath, { force: true }); } catch { /* The orphan sweep retries failed unlinks. */ }
   }
 }
 
@@ -5409,6 +5838,8 @@ function readRequestLogStoredOutcome(database: SqlDatabase, requestId: string): 
         length(request_body_text) AS request_body_chars,
         length(response_body_text) AS response_body_chars,
         request_body_ref,
+        response_body_content_type,
+        response_body_text,
         response_body_ref,
         ok,
         status_code
@@ -5427,6 +5858,8 @@ function readRequestLogStoredOutcome(database: SqlDatabase, requestId: string): 
     hasRequestBody: normalizeCount(row?.request_body_chars) > 0 || Boolean(normalizeFilterValue(String(row?.request_body_ref ?? ""))),
     hasResponseBody: normalizeCount(row?.response_body_chars) > 0 || Boolean(normalizeFilterValue(String(row?.response_body_ref ?? ""))),
     ok: normalizeCount(row?.ok) === 1,
+    responseBodyContentType: String(row?.response_body_content_type ?? ""),
+    responseBodyText: String(row?.response_body_text ?? ""),
     statusCode: normalizeCount(row?.status_code)
   };
 }
@@ -5441,6 +5874,32 @@ function applyRawTraceBodyCapturePolicy(
     bodiesSuppressed,
     input: bodiesSuppressed ? suppressRequestLogRawTraceBodies(input) : input
   };
+}
+
+function shouldPreserveExistingResponseBodyForRawTrace(
+  existingOutcome: RequestLogStoredOutcome,
+  input: RequestLogRawTraceUpdateInput,
+  responseHeaders: Record<string, string | string[]> | undefined,
+  responseBodyContentType: string | undefined,
+  sseError: string | undefined
+): boolean {
+  if (!existingOutcome.hasResponseBody) {
+    return false;
+  }
+  if (sseError) {
+    return false;
+  }
+  if (!hasMeaningfulExistingResponseBodyText(existingOutcome.responseBodyText)) {
+    return false;
+  }
+  return input.isStream === true ||
+    contentTypeLooksStreaming(responseBodyContentType) ||
+    contentTypeLooksStreaming(headerValue(responseHeaders ?? {}, "content-type"));
+}
+
+function hasMeaningfulExistingResponseBodyText(value: string): boolean {
+  const trimmed = value.trim();
+  return Boolean(trimmed && trimmed !== "{}" && trimmed !== "[]" && trimmed !== "null");
 }
 
 function serializePendingRawTraceUpdate(
@@ -5531,9 +5990,9 @@ function prunePendingRawTraceUpdates(database: SqlDatabase, now: number, bodyDir
     "SELECT update_json FROM request_log_pending_updates WHERE received_at < ?",
     [now - pendingRawTraceTtlMs]
   );
-  if (bodyDir) deleteRequestLogBodyRefs(bodyDir, bodyRefsFromPendingRawTraceRows(expiredRows));
   database.prepare("DELETE FROM request_log_pending_updates WHERE received_at < ?")
     .run(now - pendingRawTraceTtlMs);
+  if (bodyDir) deleteRequestLogBodyRefs(database, bodyDir, bodyRefsFromPendingRawTraceRows(expiredRows));
   const rows = queryRows(
     database,
     `
@@ -5549,8 +6008,8 @@ function prunePendingRawTraceUpdates(database: SqlDatabase, now: number, bodyDir
     const bytes = normalizeCount(row.update_bytes);
     if (retainedEntries >= maxPendingRawTraceEntries ||
       retainedBytes + bytes > maxPendingRawTraceTotalBytes) {
-      if (bodyDir) deleteRequestLogBodyRefs(bodyDir, bodyRefsFromPendingRawTraceRows([row]));
       remove.run(String(row.request_id ?? ""));
+      if (bodyDir) deleteRequestLogBodyRefs(database, bodyDir, bodyRefsFromPendingRawTraceRows([row]));
       continue;
     }
     retainedEntries += 1;
@@ -5829,6 +6288,7 @@ export function detectSseError(text: string, contentType?: string): string | und
 export function createSseErrorDetector(contentType?: string, force = false): SseErrorDetector {
   const active = force || contentTypeLooksSse(contentType);
   const decoder = new StringDecoder("utf8");
+  const boundary = createSseBoundaryTracker();
   let currentEvent = "";
   let dataLines: string[] = [];
   let detectedError: string | undefined;
@@ -5837,19 +6297,24 @@ export function createSseErrorDetector(contentType?: string, force = false): Sse
   let terminalEventSeen = false;
 
   const read = () => detectedError;
-  const flushEvent = () => {
+  // `complete` is true only for a blank-line-delimited dispatch. A leftover
+  // event that `finish()` flushes was never delivered to the client, so it can
+  // report an error for the log but can never be an already-visible terminal.
+  const flushEvent = (complete: boolean) => {
     const eventError = detectSseEventError(currentEvent, dataLines);
-    terminalEventSeen ||= Boolean(eventError) || isSseTerminalEvent(currentEvent, dataLines);
+    if (complete) {
+      terminalEventSeen ||= Boolean(eventError) || isSseTerminalEvent(currentEvent, dataLines);
+    }
     detectedError ??= eventError;
     currentEvent = "";
     dataLines = [];
   };
-  const processLine = (line: string) => {
+  const processLine = (line: string, complete: boolean) => {
     if (!active || detectedError) {
       return;
     }
     if (line === "") {
-      flushEvent();
+      flushEvent(complete);
       return;
     }
     if (line.startsWith(":")) {
@@ -5874,16 +6339,23 @@ export function createSseErrorDetector(contentType?: string, force = false): Sse
       }
       const rawLine = pendingLine.slice(0, newlineIndex);
       pendingLine = pendingLine.slice(newlineIndex + 1);
-      processLine(rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine);
+      processLine(rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine, true);
     }
   };
 
   return {
     append(chunk: Buffer | string) {
-      if (!active || detectedError || finished) {
+      if (!active || finished) {
         return detectedError;
       }
-      processText(Buffer.isBuffer(chunk) ? decoder.write(chunk) : chunk);
+      const text = Buffer.isBuffer(chunk) ? decoder.write(chunk) : chunk;
+      // The boundary follows every byte the client is sent, including bytes
+      // after the first detected error: a later writer still has to know where
+      // the last real event ended.
+      boundary.append(text);
+      if (!detectedError) {
+        processText(text);
+      }
       return detectedError;
     },
     finish() {
@@ -5891,16 +6363,21 @@ export function createSseErrorDetector(contentType?: string, force = false): Sse
         return detectedError;
       }
       finished = true;
-      processText(decoder.end());
-      if (pendingLine) {
-        processLine(pendingLine.endsWith("\r") ? pendingLine.slice(0, -1) : pendingLine);
-        pendingLine = "";
-      }
-      if (currentEvent || dataLines.length > 0) {
-        flushEvent();
+      const tail = decoder.end();
+      boundary.append(tail);
+      if (!detectedError) {
+        processText(tail);
+        if (pendingLine) {
+          processLine(pendingLine.endsWith("\r") ? pendingLine.slice(0, -1) : pendingLine, false);
+          pendingLine = "";
+        }
+        if (currentEvent || dataLines.length > 0) {
+          flushEvent(false);
+        }
       }
       return detectedError;
     },
+    boundaryRepair: () => boundary.repair(),
     hasTerminalEvent() {
       return terminalEventSeen;
     },
@@ -6080,6 +6557,7 @@ function extractUsageSnapshot(payload: unknown): UsageSnapshot | undefined {
     inputDetails?.cached_tokens !== undefined ||
     inputDetails?.cache_creation_tokens !== undefined ||
     usage.cached_tokens !== undefined ||
+    usage.prompt_cache_hit_tokens !== undefined ||
     usage.prompt_tokens !== undefined;
   const cacheCreation = isRecord(usage.cache_creation) ? usage.cache_creation : undefined;
   const cacheWrite5mTokens = asNumber(cacheCreation?.ephemeral_5m_input_tokens);
@@ -6090,7 +6568,8 @@ function extractUsageSnapshot(payload: unknown): UsageSnapshot | undefined {
       asNumber(usage.cache_read_tokens) ??
       asNumber(usage.cache_read_input_tokens) ??
       asNumber(usage.cached_tokens) ??
-      asNumber(inputDetails?.cached_tokens),
+      asNumber(inputDetails?.cached_tokens) ??
+      asNumber(usage.prompt_cache_hit_tokens),
     cacheWrite1hTokens,
     cacheWrite5mTokens,
     cacheWriteTokens:

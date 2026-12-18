@@ -21,5 +21,6 @@ playwright-report
 blob-report
 .tmp
 .test-dist
+docker/local-ai-gateway/*.tgz
 # Бэкапы конфига CCR: содержат ключи провайдеров
 .ccr-config-backups

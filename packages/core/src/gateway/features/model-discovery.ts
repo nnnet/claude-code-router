@@ -17,6 +17,7 @@ import { uniqueStrings } from "@ccr/core/gateway/internal/collections";
 import { contextArchiveConfigForApiKey, contextArchiveMcpEnabled } from "@ccr/core/gateway/context-archive";
 import { resolveUsageModelAttribution } from "@ccr/core/usage/model-attribution";
 import { filterModelIdsForProfile, isModelAllowedForProfile, profileForApiKey } from "@ccr/core/profiles/model-allowlist";
+import { getProviderCatalogModels } from "@ccr/core/providers/model-catalog";
 
 
 export function shouldServeGatewayModelsResponse(method: string, path: string): boolean {
@@ -227,13 +228,22 @@ function formatCompactTokenCount(tokens: number): string {
 function createOpenAICompatibleGatewayModelsResponse(config: AppConfig, profile?: ProfileConfig): Record<string, unknown> {
   const data = buildGatewayDiscoverableModelIds(config, profile).map((id) => {
     const catalogEntry = findModelCatalogEntry(id);
+    const metadata = providerModelDiscoveryForSelector(config, id).metadata;
+    const maxInputTokens = claudeGatewayModelContextWindow(catalogEntry, false, metadata);
+    const defaultReasoningLevel = metadata?.defaultReasoningLevel;
+    const supportedReasoningLevels = metadata?.supportedReasoningLevels;
     return {
       id,
       object: "model",
       created: 0,
       owned_by: gatewayModelOwner(id),
+      ...(maxInputTokens > 0 ? { context_window: maxInputTokens, max_context_window: maxInputTokens, max_input_tokens: maxInputTokens } : {}),
       type: "model",
-      ...(catalogEntry?.displayName ? { display_name: catalogEntry.displayName } : {})
+      ...(typeof defaultReasoningLevel === "string" && defaultReasoningLevel ? { default_reasoning_level: defaultReasoningLevel } : {}),
+      ...(catalogEntry?.displayName ? { display_name: catalogEntry.displayName } : {}),
+      ...(metadata?.reasoningEffortMap ? { reasoning_effort_map: metadata.reasoningEffortMap } : {}),
+      ...(metadata?.reasoningRequired !== undefined ? { reasoning_required: metadata.reasoningRequired } : {}),
+      ...(supportedReasoningLevels?.length ? { supported_reasoning_levels: supportedReasoningLevels } : {})
     };
   });
 
@@ -328,6 +338,8 @@ function createClaudeAppGatewayModelsResponse(
       display_name: exposeOneMillionContextVariant
         ? `${route.displayName} (1M context)`
         : route.displayName,
+      context_window: maxInputTokens,
+      max_context_window: maxInputTokens,
       max_input_tokens: maxInputTokens,
       max_tokens: maxOutputTokens,
       type: "model"
@@ -367,6 +379,8 @@ function createClaudeCodeModelsResponse(
       }),
       created_at: "1970-01-01T00:00:00Z",
       display_name: formatClaudeCodeModelDisplayName(claudeId, catalogEntry, model.oneMillionContext),
+      context_window: maxInputTokens,
+      max_context_window: maxInputTokens,
       max_input_tokens: maxInputTokens,
       max_tokens: maxOutputTokens,
       type: "model"
@@ -452,7 +466,11 @@ function providerModelMetadataForResolvedModel(
     return direct;
   }
   const normalizedModel = resolved.model.toLowerCase();
-  return Object.entries(metadata).find(([model]) => model.trim().toLowerCase() === normalizedModel)?.[1];
+  return Object.entries(metadata).find(([model]) => model.trim().toLowerCase() === normalizedModel)?.[1] ??
+    getProviderCatalogModels({
+      baseUrl: resolved.provider.api_base_url,
+      name: resolved.provider.name
+    }).modelMetadata?.[resolved.model];
 }
 
 
@@ -477,10 +495,9 @@ function providerModelResolutionForSelector(config: AppConfig, selector: string)
 function gatewayModelSupportsOneMillionContext(config: AppConfig, selector: string): boolean {
   const discovery = providerModelDiscoveryForSelector(config, selector);
   const metadataContextWindow = effectiveProviderContextWindow(discovery.metadata);
-  return Boolean(
-    (metadataContextWindow && metadataContextWindow >= 1_000_000) ||
-    discovery.catalogEntry?.limits?.supports1MContext
-  );
+  return metadataContextWindow !== undefined
+    ? metadataContextWindow >= 1_000_000
+    : Boolean(discovery.catalogEntry?.limits?.supports1MContext);
 }
 
 

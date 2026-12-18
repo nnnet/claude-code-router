@@ -102,6 +102,7 @@ export type AddProviderDraft = {
   credentials: ProviderCredentialDraft[];
   extraBodyText: string;
   extraHeadersText: string;
+  supportsDeferredTools: boolean;
   icon: string;
   modelDescriptions?: Record<string, string>;
   modelDisplayNames?: Record<string, string>;
@@ -184,6 +185,9 @@ export type AddProfileDraft = {
   botHandoffPhoneBluetoothTargets: string;
   botHandoffPhoneWifiTargets: string;
   botPlatform: string;
+  claudeSettingsText: string;
+  codexNativeImageGeneration: boolean;
+  codexNativeImageModel: string;
   configFile: string;
   envRows: KeyValueDraftRow[];
   fableModel: string;

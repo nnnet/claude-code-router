@@ -8,7 +8,7 @@ import { minimaxChinaProviderPreset } from "@ccr/core/providers/presets/minimax/
 import { moonshotGlobalProviderPreset } from "@ccr/core/providers/presets/moonshot/index.ts";
 import { qiniuAiProviderPreset } from "@ccr/core/providers/presets/qiniu-ai/index.ts";
 import { xiaomiMimoProviderPreset } from "@ccr/core/providers/presets/xiaomi/index.ts";
-import { AddProviderDialog, AddProviderForm, ProviderConnectivityCheckDialog, ProvidersView, uniqueProviderProbeProtocolRows } from "@ccr/ui/pages/home/components/providers.tsx";
+import { AddProviderDialog, AddProviderForm, ProviderConnectivityCheckDialog, ProvidersView, localAgentProviderAlreadyImported, localAgentProviderPluginSuffixesForCandidate, uniqueProviderProbeProtocolRows } from "@ccr/ui/pages/home/components/providers.tsx";
 import {
   applyProviderProbeResult,
   createProviderConfigFromDeepLink,
@@ -36,6 +36,7 @@ import {
   providerPresetIconUrls,
   providerProtocolOptions,
   providerProbeCandidates,
+  providerProbeModelsForProtocol,
   providerSelectableProtocolsFromProbe,
   removeLocalAgentProviderPluginsForProvider,
   setProviderPresets
@@ -147,6 +148,25 @@ test("provider save keeps explicit secondary media origins when the base URL is 
   );
 });
 
+test("#1765 saving and reopening a manual provider does not resurrect unchecked protocols", () => {
+  const baseUrl = "https://llmgw.company.test/Minimax";
+  const selected = [{ baseUrl, source: "preset" as const, type: "openai_chat_completions" as const }];
+  const previous = [
+    ...selected,
+    { baseUrl, source: "detected" as const, type: "anthropic_messages" as const }
+  ];
+  for (const mode of ["manual", "auto"] as const) {
+    const capabilities = providerCapabilitiesForSave(selected, previous, baseUrl, baseUrl);
+    assert.deepEqual(capabilities, selected);
+    const draft = createProviderDraftFromProvider({
+      api_base_url: baseUrl, capabilities, models: ["DeepSeek-V4-Flash"], name: "company",
+      protocolDetectionMode: mode, type: "openai_chat_completions"
+    });
+    assert.deepEqual(draft.selectedProtocols, ["openai_chat_completions"]);
+    assert.equal(draft.protocolDetectionMode, mode);
+  }
+});
+
 test("provider save keeps hand-written fields the dialog cannot edit", () => {
   const existing = {
     api_base_url: "https://example.test/v1",
@@ -154,6 +174,7 @@ test("provider save keeps hand-written fields the dialog cannot edit", () => {
     billing: { currency: "USD" },
     extraBody: { default: { reasoning_effort: "high" } },
     extraHeaders: { "x-tenant": "acme" },
+    forwardThinkingParameters: true,
     models: ["model-a"],
     name: "example",
     provider: "openai",
@@ -165,6 +186,7 @@ test("provider save keeps hand-written fields the dialog cannot edit", () => {
   // section edits them, so they round-trip through the draft instead.
   assert.deepEqual(providerManualFieldsForSave(existing), {
     billing: existing.billing,
+    forwardThinkingParameters: true,
     provider: existing.provider,
     transformer: existing.transformer
   });
@@ -371,6 +393,18 @@ test("AddProviderForm renders auto model refresh in advanced settings", () => {
   assert.match(html, /aria-checked="true"/);
 });
 
+test("#1912 deferred tool compatibility defaults on and remains editable after saving false", () => {
+  assert.equal(createProviderDraft([]).supportsDeferredTools, true);
+  const draft = createProviderDraftFromProvider({ name: "Legacy", models: ["tool-model"], supportsDeferredTools: false });
+  assert.equal(draft.supportsDeferredTools, false);
+  const html = renderToStaticMarkup(React.createElement(AddProviderForm, {
+    activeStep: "verify", draft, error: "", mode: "edit", onChange: () => undefined,
+    probeLoading: false, providers: []
+  }));
+  assert.match(html, /aria-label="Deferred tool loading"[^>]*aria-checked="false"|aria-checked="false"[^>]*aria-label="Deferred tool loading"/);
+  assert.match(html, /tool definitions are sent without defer_loading/);
+});
+
 test("edit provider dialog keeps advanced settings collapsed by default", () => {
   const draft = {
     ...createProviderDraft([]),
@@ -516,7 +550,7 @@ test("AddProviderDialog progressively reveals provider setup steps", () => {
   assert.match(html, /sm:w-\[min\(1040px,calc\(100vw-3rem\)\)\]/);
   assert.doesNotMatch(html, /max-w-\[760px\]/);
   assert.doesNotMatch(html, /max-w-\[1040px\]/);
-  assert.match(html, />1 \/ 4</);
+  assert.doesNotMatch(html, />1 \/ 4</);
   assert.match(html, />Next</);
   assert.doesNotMatch(html, />Cancel<\/button>/);
   assert.doesNotMatch(html, /Add credentials/);
@@ -1565,6 +1599,60 @@ test("New API user balance template adds configurable user self connector", () =
   assert.equal(connectors[1].headers.Authorization, "Bearer <new-api-access-token>");
   assert.equal(connectors[1].headers["New-Api-User"], "42");
   assert.equal(connectors[1].mapping.meters[0].id, "new_api_user_balance");
+});
+
+test("Zen and Go candidates use distinct local agent plugin suffixes", () => {
+  const zenCandidate = {
+    id: "opencode-api-anthropic-messages",
+    importable: true,
+    kind: "opencode",
+    models: ["shared-model"],
+    name: "OpenCode Zen (Anthropic)",
+    protocol: "anthropic_messages",
+    status: "available"
+  };
+  const goCandidate = {
+    ...zenCandidate,
+    id: "opencode-go-api-anthropic-messages",
+    name: "OpenCode Go (Anthropic)"
+  };
+
+  assert.deepEqual(localAgentProviderPluginSuffixesForCandidate(zenCandidate), [
+    "-opencode-anthropic-messages-api-key",
+    "-opencode-anthropic-messages-api-key-internal"
+  ]);
+  assert.deepEqual(localAgentProviderPluginSuffixesForCandidate(goCandidate), [
+    "-opencode-go-anthropic-messages-api-key",
+    "-opencode-go-anthropic-messages-api-key-internal"
+  ]);
+
+  const zenProvider = {
+    api_key: "ccr-local-agent-login",
+    models: ["shared-model"],
+    name: "OpenCode Zen (Anthropic)"
+  };
+  const zenPlugin = {
+    key: "ccr-local-agent-opencode-zen-anthropic-opencode-anthropic-messages-api-key",
+    providerName: "OpenCode Zen (Anthropic)"
+  };
+  assert.equal(localAgentProviderAlreadyImported(zenCandidate, [zenProvider], [zenPlugin]), true);
+  assert.equal(localAgentProviderAlreadyImported(goCandidate, [zenProvider], [zenPlugin]), false);
+});
+
+test("provider probe models prefer the protocol-scoped list", () => {
+  const probe = {
+    models: ["chat-model", "responses-model"],
+    normalizedBaseUrl: "https://opencode.ai/zen/go",
+    protocolModels: {
+      openai_chat_completions: ["chat-model"],
+      openai_responses: ["responses-model"]
+    },
+    protocols: []
+  };
+  assert.deepEqual(providerProbeModelsForProtocol(probe, "openai_responses"), ["responses-model"]);
+  assert.deepEqual(providerProbeModelsForProtocol(probe, "anthropic_messages"), ["chat-model", "responses-model"]);
+  assert.deepEqual(providerProbeModelsForProtocol({ ...probe, protocolModels: undefined }, "openai_responses"), ["chat-model", "responses-model"]);
+  assert.deepEqual(providerProbeModelsForProtocol(undefined, "openai_responses"), []);
 });
 
 function providerInstallLinkPayload(link) {
