@@ -1,0 +1,50 @@
+name: Feature branch SSE validation
+on:
+  push:
+    branches:
+      - ci/feature-sse-5a002d81
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CANDIDATE_SHA: 5a002d81c92fb5c4c2009fef6bee4601e860cf6a
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Validate feature head
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/ccr-source" "$CANDIDATE_SHA" && install -D .validation/feature-sse-fallback.mjs "$RUNNER_TEMP/ccr-source/bdd/steps/upstream-sse-fallback.mjs" && python3 .validation/run-checks.py "$RUNNER_TEMP/ccr-source" "$RUNNER_TEMP/ccr-sse-receipts" "$CANDIDATE_SHA"
+      - name: Upload test receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sse-test-receipts
+          path: ${{ runner.temp }}/ccr-sse-receipts
+  completion:
+    needs: test
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - name: Report terminal test result on feature head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_SHA: 5a002d81c92fb5c4c2009fef6bee4601e860cf6a
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          case "$TEST_RESULT" in
+            success) result=success ;;
+            failure) result=failure ;;
+            *) result=error ;;
+          esac
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$CANDIDATE_SHA" -f state="$result" -f context="validation/feature-sse" -f description="SSE tests and rollout: $TEST_RESULT" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
