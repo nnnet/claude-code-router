@@ -53,7 +53,7 @@ rpc() {
   local method="$1" request="$2" output="$3"
   curl --disable -fsS --connect-timeout 5 --max-time 60 \
     --header "@$tmp/headers" --data-binary "@$request" "${url%/}/api/ccr/rpc" > "$tmp/response" \
-    || die "CCR не выполнил $method. Проверьте адрес и токен управления"
+    || die "CCR не выполнил $method"
   jq -e 'select(.ok == true and has("value")) | .value' "$tmp/response" > "$output" 2>/dev/null \
     || die "CCR отклонил $method"
 }
@@ -87,15 +87,22 @@ if (( apply && count == 0 )); then
   jq -c --arg id "$codex_id" --arg name "$codex_name" '
     [.Providers[] | select(.id == $id or .name == $name)] as $conflicts
     | if ($conflicts | length) > 0 then error("provider id or name in use")
-      else {method:"importLocalAgentProvider",args:[{id:$id,providerNames:[.Providers[].name]}]} end
+      else {method:"importLocalAgentProvider",args:[{id:$id,providerNames:[.Providers[].name],forceRefresh:true}]} end
   ' "$tmp/config" > "$tmp/request" 2>/dev/null || die 'имя Codex API или id codex-api уже занят другим провайдером'
   rpc importLocalAgentProvider "$tmp/request" "$tmp/import"
+  jq -e '.catalogSource == "upstream"' "$tmp/import" >/dev/null \
+    || die 'CCR не подтвердил получение каталога напрямую от Codex'
   jq -e --arg name "$codex_name" --arg protocol "$codex_protocol" --arg url "$codex_url" '
     .provider | select(.name == $name and .protocol == $protocol and .baseUrl == $url)
   ' "$tmp/import" > "$tmp/catalog" 2>/dev/null || die 'CCR вернул неожиданные параметры OAuth-провайдера Codex'
 else
-  jq -nc --arg id "$codex_id" '{method:"probeLocalAgentProvider",args:[{id:$id,forceRefresh:true}]}' > "$tmp/request"
+  jq -nc --arg id "$codex_id" --argjson apply "$apply" \
+    '{method:"probeLocalAgentProvider",args:[{id:$id,forceRefresh:($apply == 1)}]}' > "$tmp/request"
   rpc probeLocalAgentProvider "$tmp/request" "$tmp/probe"
+  if (( apply )); then
+    jq -e '.catalogSource == "upstream"' "$tmp/probe" >/dev/null \
+      || die 'CCR не подтвердил получение каталога напрямую от Codex'
+  fi
   jq -e '.candidate' "$tmp/probe" > "$tmp/catalog" 2>/dev/null || die 'CCR вернул пустой каталог Codex'
 fi
 

@@ -21,7 +21,7 @@ const keepalive = ': keepalive\n\nevent: ping\ndata: {"type":"ping"}\n\n';
 const calls = [];
 const receipts = [];
 let sendDelayedFrame;
-let slow = true;
+let primaryResponse = "delayed";
 
 function chatStream(model, marker) {
   const chunk = {
@@ -41,9 +41,13 @@ const provider = createServer(async (request, response) => {
   response.writeHead(200, { "content-type": "text/event-stream" });
   if (model === backup) {
     response.end(chatStream(backup, "fallback-answer"));
-  } else if (model === primary && slow) {
+  } else if (primaryResponse === "delayed") {
     sendDelayedFrame = () => response.end(chatStream(primary, "delayed-answer"));
     response.write(keepalive);
+  } else if (primaryResponse === "error") {
+    response.write('event: error\rdata: {"type":"error","message":"fixture-primary-error"}\r');
+    await sleep(20);
+    response.write("\r");
   } else {
     response.end(keepalive);
   }
@@ -157,13 +161,24 @@ try {
   });
 
   await check("REQ-SSE-002", async () => {
-    slow = false;
+    primaryResponse = "keepalive";
     calls.length = 0;
     const response = await request();
     assert.equal(response.status, 200);
     const body = await response.text();
     assert.match(body, /fallback-answer/);
     assert.doesNotMatch(body, /keepalive/);
+    assert.deepEqual(calls, [primary, backup]);
+  });
+
+  await check("REQ-SSE-003", async () => {
+    primaryResponse = "error";
+    calls.length = 0;
+    const response = await request();
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    assert.match(body, /fallback-answer/);
+    assert.doesNotMatch(body, /fixture-primary-error/);
     assert.deepEqual(calls, [primary, backup]);
   });
   exitCode = 0;

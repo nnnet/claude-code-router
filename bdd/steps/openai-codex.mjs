@@ -26,6 +26,7 @@ const protocol = "openai_responses";
 const calls = [];
 const checks = [];
 let available = true;
+let catalogResponse = "upstream";
 let models = ["codex-v1", "codex-v2"];
 let config = { Providers: [existingProvider], providerPlugins: [existingPlugin], preferredProvider: "Other" };
 const catalog = () => ({ models, modelMetadata: { "codex-v1": { contextWindow: 256000 } } });
@@ -49,15 +50,19 @@ const server = createServer(async (request, response) => {
         value = available ? [{ id: "codex-api", importable: true }] : [];
         break;
       case "probeLocalAgentProvider":
-        assert.deepEqual(args, [{ id: "codex-api", forceRefresh: true }]);
-        value = { candidate: catalog() };
+        assert.deepEqual(args, [{ id: "codex-api", forceRefresh: calls.at(-2) === "getConfig" }]);
+        value = { candidate: catalog(), catalogSource: catalogResponse === "legacy" ? undefined : catalogResponse };
         break;
       case "getConfig":
         value = config;
         break;
       case "importLocalAgentProvider":
-        assert.deepEqual(args, [{ id: "codex-api", providerNames: ["Other"] }]);
-        value = { provider: { ...catalog(), name: "Codex API", baseUrl: codexUrl, protocol, apiKey: "ccr-local-agent-login" }, providerPlugins: pluginTemplates };
+        assert.deepEqual(args, [{ id: "codex-api", providerNames: ["Other"], forceRefresh: true }]);
+        value = {
+          catalogSource: catalogResponse === "legacy" ? undefined : catalogResponse,
+          provider: { ...catalog(), name: "Codex API", baseUrl: codexUrl, protocol, apiKey: "ccr-local-agent-login" },
+          providerPlugins: pluginTemplates
+        };
         break;
       case "saveConfig":
         assert.deepEqual(args[1], { applyProfile: false });
@@ -67,8 +72,12 @@ const server = createServer(async (request, response) => {
       default:
         assert.fail(`Unexpected RPC ${method}`);
     }
-    response.writeHead(200, { "content-type": "application/json" });
-    response.end(JSON.stringify({ ok: true, value }));
+    const failed = catalogResponse === "error" && args[0]?.forceRefresh;
+    response.writeHead(failed ? 500 : 200, { "content-type": "application/json" });
+    const result = failed
+      ? { ok: false, error: { message: "Codex model probe returned HTTP 500." } }
+      : { ok: true, value };
+    response.end(JSON.stringify(result));
   } catch (error) {
     response.writeHead(500);
     response.end();
@@ -153,6 +162,30 @@ try {
       return true;
     });
     assert.deepEqual(calls, ["getLocalAgentProviderCandidates"]);
+  });
+
+  await check("REQ-CODEX-004", async () => {
+    available = true;
+    const savedConfig = config;
+    const beforeImport = { ...config, Providers: [existingProvider], providerPlugins: [existingPlugin] };
+    for (const [before, method, result] of [
+      [savedConfig, "probeLocalAgentProvider", "error"],
+      [beforeImport, "importLocalAgentProvider", "error"],
+      [savedConfig, "probeLocalAgentProvider", "local"],
+      [beforeImport, "importLocalAgentProvider", "legacy"]
+    ]) {
+      config = structuredClone(before);
+      catalogResponse = result;
+      calls.length = 0;
+      await assert.rejects(run("--apply"), (error) => {
+        assertNoSecrets(error);
+        assert.equal(error.code, 1);
+        assert.ok(error.stderr.includes(result === "error" ? method : "CCR не подтвердил получение каталога напрямую от Codex"));
+        return true;
+      });
+      assert.deepEqual(calls, ["getLocalAgentProviderCandidates", "getConfig", method]);
+      assert.deepEqual(config, before);
+    }
   });
   exitCode = 0;
 } finally {
