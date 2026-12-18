@@ -101,8 +101,8 @@ try {
     gateway: { coreHost: host, corePort, host, port: gatewayPort },
     preferredProvider: "Primary",
     Providers: [
-      { api_base_url: fixtureUrl, id: "primary", models: [primary], name: "Primary", type: "openai_chat_completions" },
-      { api_base_url: fixtureUrl, id: "backup", models: [backup], name: "Backup", type: "openai_chat_completions" }
+      { api_base_url: fixtureUrl, api_key: "fixture-primary-key", id: "primary", models: [primary], name: "Primary", type: "openai_chat_completions" },
+      { api_base_url: fixtureUrl, api_key: "fixture-backup-key", id: "backup", models: [backup], name: "Backup", type: "openai_chat_completions" }
     ],
     Router: { fallback: { mode: "model-chain", models: [`Backup/${backup}`], retryCount: 0 }, rules: [] }
   }));
