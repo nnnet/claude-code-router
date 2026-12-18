@@ -1,0 +1,36 @@
+bdd/steps/openai-codex.mjs
+  s_e8357ff0ec2e28::t_a40078c51dcef8 1-164
+bdd/steps/check-redundancy.sh
+  s_e8357ff0ec2e28::t_9bef9489d1decd 42
+Makefile
+  s_e8357ff0ec2e28::t_9bef9489d1decd 1,3,20-24
+  s_e8357ff0ec2e28::t_eed80859e73a94 25
+scripts/get-models-openai-codex.sh
+  s_e8357ff0ec2e28::t_ee29d357c4dd1e 1-46,49-111,116-117,121-125,127-130,132-154
+  s_e8357ff0ec2e28::t_cea082ae6d758b 112-115,118-120,126,131
+  s_e8357ff0ec2e28::t_a40078c51dcef8 47-48
+tests/system/openai-codex-live.mjs
+  s_e8357ff0ec2e28::t_2286ba3aaf11d7 37,40,99-102,115,159-161
+  s_e8357ff0ec2e28::t_8f8a1c9f7744dc 1-36,38-39,41-98,103-114,116-120,122-126,144-150,152-158,162-174
+  s_e8357ff0ec2e28::t_d6674797de4f61 121,127-143,151
+bdd/features/openai-codex.feature
+  s_e8357ff0ec2e28::t_9bef9489d1decd 1-19
+openspec/specs/openai-codex-catalog/spec.md
+  s_e8357ff0ec2e28::t_9bef9489d1decd 1-34
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "dc035035d74785ed403a382023a3fc368e841b1d",
+  "prompts": {},
+  "sessions": {
+    "s_e8357ff0ec2e28": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28877-b6ba-71d0-bb5c-b2cc6680e5ff",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "nnnet <21066097+nnnet@users.noreply.github.com>"
+    }
+  }
+}
