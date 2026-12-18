@@ -286,11 +286,10 @@ test("profile service honors the top-level profile disabled flag", { skip: !proc
 
 test("profile service does not rewrite user Claude settings for stale legacy profile flags without profiles", { skip: !process.env.CCR_INTERNAL_HOME_DIR }, async () => {
   const home = mkdtempSync(path.join(os.tmpdir(), "ccr-stale-legacy-profile-home-"));
-  const previousHome = process.env.HOME;
+  const previousRuntimeHome = process.env.CCR_INTERNAL_HOME_DIR;
   const takeoverFile = path.join(CONFIGDIR, "global-profile-takeover.json");
   try {
-    process.env.HOME = home;
-    assert.equal(os.homedir(), home);
+    process.env.CCR_INTERNAL_HOME_DIR = home;
     const settingsFile = path.join(home, ".claude", "settings.json");
     mkdirSync(path.dirname(settingsFile), { recursive: true });
     const originalSettings = `${JSON.stringify({
@@ -359,10 +358,10 @@ test("profile service does not rewrite user Claude settings for stale legacy pro
     restoreGlobalProfileConfigsOnExit([], { manageMarker: true });
     rmSync(takeoverFile, { force: true });
     rmSync(home, { force: true, recursive: true });
-    if (previousHome === undefined) {
-      delete process.env.HOME;
+    if (previousRuntimeHome === undefined) {
+      delete process.env.CCR_INTERNAL_HOME_DIR;
     } else {
-      process.env.HOME = previousHome;
+      process.env.CCR_INTERNAL_HOME_DIR = previousRuntimeHome;
     }
   }
 });
@@ -738,10 +737,10 @@ test("profile service overwrites generated bin files without creating backups", 
 
 test("profile service refreshes CCR-managed global Claude gateway env for generated profiles", { skip: !process.env.CCR_INTERNAL_HOME_DIR }, async () => {
   const home = mkdtempSync(path.join(os.tmpdir(), "ccr-generated-claude-global-env-"));
-  const previousHome = process.env.HOME;
+  const previousRuntimeHome = process.env.CCR_INTERNAL_HOME_DIR;
   const takeoverFile = path.join(CONFIGDIR, "global-profile-takeover.json");
   try {
-    process.env.HOME = home;
+    process.env.CCR_INTERNAL_HOME_DIR = home;
     rmSync(takeoverFile, { force: true });
     const settingsFile = path.join(home, ".claude", "settings.json");
     mkdirSync(path.dirname(settingsFile), { recursive: true });
@@ -801,10 +800,10 @@ test("profile service refreshes CCR-managed global Claude gateway env for genera
     restoreGlobalProfileConfigsOnExit([], { manageMarker: true });
     rmSync(takeoverFile, { force: true });
     rmSync(home, { force: true, recursive: true });
-    if (previousHome === undefined) {
-      delete process.env.HOME;
+    if (previousRuntimeHome === undefined) {
+      delete process.env.CCR_INTERNAL_HOME_DIR;
     } else {
-      process.env.HOME = previousHome;
+      process.env.CCR_INTERNAL_HOME_DIR = previousRuntimeHome;
     }
   }
 });
@@ -1903,9 +1902,9 @@ test("profile service clears stale Claude Code ToolHub artifacts when no gateway
 });
 
 test("profile service restores managed global Claude settings when only CCR-scoped Claude profiles are active", () => {
-  const previousHome = process.env.HOME;
+  const previousRuntimeHome = process.env.CCR_INTERNAL_HOME_DIR;
   const home = mkdtempSync(path.join(os.tmpdir(), "ccr-profile-home-"));
-  process.env.HOME = home;
+  process.env.CCR_INTERNAL_HOME_DIR = home;
   try {
     const settingsFile = path.join(home, ".claude", "settings.json");
     mkdirSync(path.dirname(settingsFile), { recursive: true });
@@ -1950,19 +1949,19 @@ test("profile service restores managed global Claude settings when only CCR-scop
     assert.equal(restored.env.CCR_CLAUDE_CODE_MODEL, undefined);
     assert.equal(restored.env.CODEXL_CLAUDE_CODE_MODEL, undefined);
   } finally {
-    if (previousHome === undefined) {
-      delete process.env.HOME;
+    if (previousRuntimeHome === undefined) {
+      delete process.env.CCR_INTERNAL_HOME_DIR;
     } else {
-      process.env.HOME = previousHome;
+      process.env.CCR_INTERNAL_HOME_DIR = previousRuntimeHome;
     }
     rmSync(home, { force: true, recursive: true });
   }
 });
 
 test("profile service keeps managed global Claude settings when a global Claude profile is active", () => {
-  const previousHome = process.env.HOME;
+  const previousRuntimeHome = process.env.CCR_INTERNAL_HOME_DIR;
   const home = mkdtempSync(path.join(os.tmpdir(), "ccr-profile-home-"));
-  process.env.HOME = home;
+  process.env.CCR_INTERNAL_HOME_DIR = home;
   try {
     const settingsFile = path.join(home, ".claude", "settings.json");
     mkdirSync(path.dirname(settingsFile), { recursive: true });
@@ -1995,10 +1994,10 @@ test("profile service keeps managed global Claude settings when a global Claude 
     assert.equal(statuses.length, 0);
     assert.equal(current.env.ANTHROPIC_MODEL, "Fusion/GLM-5.2V");
   } finally {
-    if (previousHome === undefined) {
-      delete process.env.HOME;
+    if (previousRuntimeHome === undefined) {
+      delete process.env.CCR_INTERNAL_HOME_DIR;
     } else {
-      process.env.HOME = previousHome;
+      process.env.CCR_INTERNAL_HOME_DIR = previousRuntimeHome;
     }
     rmSync(home, { force: true, recursive: true });
   }
@@ -2250,11 +2249,13 @@ async function applyProfileFixture(config, options) {
 test("profile service keeps a default ~/.claude profile on Claude Code's own global config file", { skip: !process.env.CCR_INTERNAL_HOME_DIR }, async () => {
   const home = mkdtempSync(path.join(os.tmpdir(), "ccr-claude-default-home-"));
   const previousHome = process.env.HOME;
+  const previousRuntimeHome = process.env.CCR_INTERNAL_HOME_DIR;
   const takeoverFile = path.join(CONFIGDIR, "global-profile-takeover.json");
   const profileId = "default-home-claude-code";
   const commandExtension = process.platform === "win32" ? ".cmd" : "";
   try {
     process.env.HOME = home;
+    process.env.CCR_INTERNAL_HOME_DIR = home;
     assert.equal(os.homedir(), home);
     rmSync(takeoverFile, { force: true });
     const settingsFile = path.join(home, ".claude", "settings.json");
@@ -2311,6 +2312,11 @@ test("profile service keeps a default ~/.claude profile on Claude Code's own glo
       delete process.env.HOME;
     } else {
       process.env.HOME = previousHome;
+    }
+    if (previousRuntimeHome === undefined) {
+      delete process.env.CCR_INTERNAL_HOME_DIR;
+    } else {
+      process.env.CCR_INTERNAL_HOME_DIR = previousRuntimeHome;
     }
     rmSync(home, { force: true, recursive: true });
   }

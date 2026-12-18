@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
@@ -265,7 +266,8 @@ test("profile config paths honor CCR, custom, and global scopes", () => {
     resolveCodexConfigFile(configDir, workbuddyProfile),
     path.join(configDir, "profiles", "workbuddy-main", "workbuddy", "config.toml")
   );
-  assert.equal(resolveCodexConfigFile(configDir, globalCodex), path.join(process.env.HOME, "codex-home", "config.toml"));
+  const runtimeHome = process.env.CCR_INTERNAL_HOME_DIR || os.homedir();
+  assert.equal(resolveCodexConfigFile(configDir, globalCodex), path.join(runtimeHome, "codex-home", "config.toml"));
   assert.equal(
     resolveOpenCodeConfigFile(configDir, openCodeProfile),
     path.join(configDir, "profiles", "opencode-main", "opencode", "opencode.jsonc")
@@ -289,24 +291,35 @@ test("profileOpenCommand quotes profile references for shell usage", () => {
 });
 
 test("buildProfileLaunchPlan leaves CLAUDE_CONFIG_DIR unset for a profile on the default ~/.claude", () => {
-  const previousHome = process.env.HOME;
-  const home = path.join(path.sep, "tmp", "ccr-launch-core-home");
-  process.env.HOME = home;
+  const configDir = path.join(path.sep, "tmp", "ccr-config");
+  const settingsFile = path.join(os.homedir(), ".claude", "settings.json");
+  const globalProfile = { ...claudeProfile, id: "claude-global", scope: "global", settingsFile };
+  const defaultPlan = buildProfileLaunchPlan(configDir, globalProfile, "cli");
+  assert.equal("CLAUDE_CONFIG_DIR" in defaultPlan.env, false);
+});
+
+test("global Claude and Codex profiles resolve paths under the isolated runtime home", () => {
+  const previousHome = process.env.CCR_INTERNAL_HOME_DIR;
+  const home = path.resolve(os.tmpdir(), "ccr-launch-core-home");
+  process.env.CCR_INTERNAL_HOME_DIR = home;
   try {
     const configDir = path.join(path.sep, "tmp", "ccr-config");
-    const globalProfile = { ...claudeProfile, id: "claude-global", scope: "global", settingsFile: undefined };
+    const globalProfile = { ...claudeProfile, id: "claude-global", scope: "global", settingsFile: "~/.claude/settings.json" };
     assert.equal(resolveClaudeCodeSettingsFile(configDir, globalProfile), path.join(home, ".claude", "settings.json"));
     const defaultPlan = buildProfileLaunchPlan(configDir, globalProfile, "cli");
-    assert.equal("CLAUDE_CONFIG_DIR" in defaultPlan.env, false);
+    assert.equal(defaultPlan.env.CLAUDE_CONFIG_DIR, path.join(home, ".claude"));
+
+    const globalCodex = { ...codexProfile, id: "codex-global", scope: "global", configFile: "~/.codex/config.toml" };
+    assert.equal(resolveCodexConfigFile(configDir, globalCodex), path.join(home, ".codex", "config.toml"));
 
     const customSettings = path.join(home, ".claude-work", "settings.json");
     const customPlan = buildProfileLaunchPlan(configDir, { ...globalProfile, settingsFile: customSettings }, "cli");
     assert.equal(customPlan.env.CLAUDE_CONFIG_DIR, path.dirname(customSettings));
   } finally {
     if (previousHome === undefined) {
-      delete process.env.HOME;
+      delete process.env.CCR_INTERNAL_HOME_DIR;
     } else {
-      process.env.HOME = previousHome;
+      process.env.CCR_INTERNAL_HOME_DIR = previousHome;
     }
   }
 });
