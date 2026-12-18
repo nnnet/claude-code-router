@@ -11,7 +11,7 @@ source = Path(sys.argv[1])
 output = Path(sys.argv[2])
 sha = sys.argv[3]
 commands = {
-    "install": "ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci",
+    "install": "sudo apt-get update && sudo apt-get install -y ripgrep && ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci",
     "bdd": "$(MAKE) -f Makefile -j1 bdd",
     "acceptance-redundancy": "$(MAKE) -f Makefile -j1 acceptance-redundancy",
     "openspec-validate": "npx --yes --package=@fission-ai/openspec@1.11.0 -c 'make -f Makefile -j1 openspec-validate'",
