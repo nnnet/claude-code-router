@@ -1,0 +1,68 @@
+packages/core/src/contracts/app.ts
+  s_e8357ff0ec2e28::t_2973920124bfef 482
+  s_e8357ff0ec2e28::t_3ee91796f9c62d 487-488,491,503
+packages/core/test/unit/gateway/upstream-executor.test.mjs
+  s_e8357ff0ec2e28::t_df530f9f4c8ace 803-806
+scripts/get-models-openai-codex.sh
+  s_e8357ff0ec2e28::t_3ee91796f9c62d 93-94,102-105
+  s_e8357ff0ec2e28::t_df530f9f4c8ace 56
+  s_e8357ff0ec2e28::t_2973920124bfef 90,99-100
+packages/core/src/gateway/request/sse-terminal.ts
+  s_e8357ff0ec2e28::t_c53044210811ed 2,84,124,129,138,146-148,157
+packages/core/test/unit/gateway/stream-terminal-error-frame.test.mjs
+  s_e8357ff0ec2e28::t_5131755ffe9740 7,460-470
+  s_e8357ff0ec2e28::t_73a0c57c2376ca 471
+packages/core/src/gateway/request/sse-error.ts
+  s_e8357ff0ec2e28::t_c53044210811ed 4,54,106,118-119,121,127
+packages/core/src/agents/local-providers/codex.ts
+  s_e8357ff0ec2e28::t_b18931ad55ad9b 659
+  s_e8357ff0ec2e28::t_3ee91796f9c62d 4,274,278,302,305,638,643,649
+  s_e8357ff0ec2e28::t_4e2097161ad2e6 640,642
+  s_e8357ff0ec2e28::t_2973920124bfef 41-42,265-269,298-301,622,631-637,639,641,644-648,660-663,667
+openspec/specs/upstream-sse-fallback/spec.md
+  s_e8357ff0ec2e28::t_b18931ad55ad9b 26-34
+bdd/steps/upstream-sse-fallback.mjs
+  s_e8357ff0ec2e28::t_641b46cbf2d59d 24,44,47-50,164,173-181
+  s_e8357ff0ec2e28::t_7fc0855ed55839 182-183
+packages/core/src/gateway/upstream/executor.ts
+  s_e8357ff0ec2e28::t_c53044210811ed 27,1352
+bdd/features/openai-codex.feature
+  s_e8357ff0ec2e28::t_df530f9f4c8ace 20
+  s_e8357ff0ec2e28::t_b18931ad55ad9b 21-25
+packages/core/test/unit/agents/local-agent-provider-codex.test.mjs
+  s_e8357ff0ec2e28::t_4e2097161ad2e6 43-45,55-57
+  s_e8357ff0ec2e28::t_5131755ffe9740 2-4,14,17-42,46-54,58
+  s_e8357ff0ec2e28::t_50622d4e377609 59
+bdd/steps/openai-codex.mjs
+  s_e8357ff0ec2e28::t_df530f9f4c8ace 75-78
+  s_e8357ff0ec2e28::t_641b46cbf2d59d 79-80
+  s_e8357ff0ec2e28::t_4e2097161ad2e6 29,54,61-65,171-175,178,183
+  s_e8357ff0ec2e28::t_da8bc2ae63090f 53,60,166-170,176-177,179-182,184-188
+  s_e8357ff0ec2e28::t_fc10d15ccb6da0 189
+packages/core/src/agents/local-providers/service.ts
+  s_e8357ff0ec2e28::t_2973920124bfef 43,66
+openspec/specs/openai-codex-catalog/spec.md
+  s_e8357ff0ec2e28::t_b18931ad55ad9b 35-37,39-43
+  s_e8357ff0ec2e28::t_df530f9f4c8ace 38
+packages/core/src/gateway/request/sse-lines.ts
+  s_e8357ff0ec2e28::t_c53044210811ed 1-33
+bdd/features/upstream-sse-fallback.feature
+  s_e8357ff0ec2e28::t_df530f9f4c8ace 14
+  s_e8357ff0ec2e28::t_b18931ad55ad9b 15-19
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "336eff16febefb5f48bcacf8fa4b6e12c816d1ad",
+  "prompts": {},
+  "sessions": {
+    "s_e8357ff0ec2e28": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28877-b6ba-71d0-bb5c-b2cc6680e5ff",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "nnnet <21066097+nnnet@users.noreply.github.com>"
+    }
+  }
+}
