@@ -1,0 +1,41 @@
+packages/core/src/config/config.ts
+  s_e8357ff0ec2e28::t_3684859b7c7cdd 1942
+packages/core/src/config/default-config.ts
+  s_e8357ff0ec2e28::t_c88ca75c19ec1c 45
+packages/core/src/contracts/app.ts
+  s_e8357ff0ec2e28::t_b248aefd8cf9bc 755-760
+packages/core/src/gateway/request/pipeline.ts
+  s_e8357ff0ec2e28::t_12028061274da2 5
+packages/core/src/gateway/request/sse-error.ts
+  s_e8357ff0ec2e28::t_3bb25b25240fdb 1-261
+packages/core/src/gateway/upstream/executor.ts
+  s_e8357ff0ec2e28::t_f95f46f152f090 26,493,500-505,514,530,1227-1449
+packages/core/src/observability/request-log-store.ts
+  s_e8357ff0ec2e28::t_926c53cb330b04 25,343
+packages/core/test/unit/config/config-stream-fallback.test.mjs
+  s_e8357ff0ec2e28::t_c3aba964f8b2f6 1-17
+packages/core/test/unit/gateway/upstream-executor.test.mjs
+  s_e8357ff0ec2e28::t_0c2a45b62ad43f 674-907
+packages/ui/src/pages/home/components/routing.tsx
+  s_e8357ff0ec2e28::t_cd41ce71cf14f4 288-300
+packages/ui/src/pages/home/shared/i18n.tsx
+  s_e8357ff0ec2e28::t_7ea28039b447e7 1171-1172
+packages/ui/src/pages/home/shared/routing.ts
+  s_e8357ff0ec2e28::t_a0b9ec1cfac006 87-90
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "970853facf5f0da9f3aefc68ed7143260e7394f5",
+  "prompts": {},
+  "sessions": {
+    "s_e8357ff0ec2e28": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28877-b6ba-71d0-bb5c-b2cc6680e5ff",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "nnnet <21066097+nnnet@users.noreply.github.com>"
+    }
+  }
+}
