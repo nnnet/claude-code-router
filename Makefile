@@ -1,6 +1,6 @@
-.PHONY: bdd bdd-provider-free-model-scripts bdd-free-model-refresh bdd-upstream-sse build-bdd-upstream-sse smoke-provider-free-models-live acceptance-redundancy spec-coverage openspec-validate
+.PHONY: bdd bdd-provider-free-model-scripts bdd-free-model-refresh bdd-upstream-sse bdd-openai-codex build-bdd-upstream-sse smoke-provider-free-models-live smoke-openai-codex-live acceptance-redundancy spec-coverage openspec-validate
 
-bdd: bdd-provider-free-model-scripts bdd-free-model-refresh bdd-upstream-sse
+bdd: bdd-provider-free-model-scripts bdd-free-model-refresh bdd-upstream-sse bdd-openai-codex
 
 bdd-provider-free-model-scripts:
 	@./bdd/steps/provider-free-model-scripts.sh
@@ -16,6 +16,12 @@ build-bdd-upstream-sse:
 
 smoke-provider-free-models-live:
 	@./bdd/steps/provider-free-models-live-smoke.sh
+
+bdd-openai-codex:
+	@node bdd/steps/openai-codex.mjs
+
+smoke-openai-codex-live: build-bdd-upstream-sse
+	@node tests/system/openai-codex-live.mjs
 
 acceptance-redundancy:
 	@./bdd/steps/check-redundancy.sh

@@ -39,5 +39,5 @@ duplicate_requirements="$(rg --no-filename -o 'run_case "REQ-[^"]+|check\("REQ-[
   exit 1
 }
 
-[[ "$(grep -c '^bdd: bdd-provider-free-model-scripts bdd-free-model-refresh bdd-upstream-sse$' "$ROOT/Makefile")" == 1 ]]
+[[ "$(grep -c '^bdd: bdd-provider-free-model-scripts bdd-free-model-refresh bdd-upstream-sse bdd-openai-codex$' "$ROOT/Makefile")" == 1 ]]
 printf 'No repeated Compose startup, scenarios, requirement executions, or aggregate suite calls found.\n'
