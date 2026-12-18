@@ -1,0 +1,28 @@
+packages/core/src/profiles/launch-core.ts
+  s_e8357ff0ec2e28::t_15c1dbee2deeff 9,328
+packages/core/test/integration/profiles/profile-service.test.mjs
+  s_e8357ff0ec2e28::t_ea0f67941f62ee 289,292,361-362,364,740,743,803-804,806,1905,1907,1952-1953,1955,1962,1964,1997-1998,2000,2252,2258,2316-2319
+  s_e8357ff0ec2e28::t_a7d82f72c28b14 2320
+packages/core/test/unit/profiles/profile-launch-core.test.mjs
+  s_e8357ff0ec2e28::t_d1d5d5ab8f4b92 2,269-270,294-304,307,310-313,320,322
+packages/core/src/profiles/service.ts
+  s_e8357ff0ec2e28::t_15c1dbee2deeff 63
+packages/core/src/runtime/app-paths.ts
+  s_e8357ff0ec2e28::t_15c1dbee2deeff 35-45
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d88b5f216d5ae87e359872fc354a2c67c3c79016",
+  "prompts": {},
+  "sessions": {
+    "s_e8357ff0ec2e28": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28877-b6ba-71d0-bb5c-b2cc6680e5ff",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "nnnet <21066097+nnnet@users.noreply.github.com>"
+    }
+  }
+}
