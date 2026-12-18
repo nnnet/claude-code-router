@@ -33,11 +33,11 @@ duplicate_scenarios="$(awk '/^  Scenario: /{sub(/^  Scenario: /, ""); print}' "$
   exit 1
 }
 
-duplicate_requirements="$(grep -h -oE 'run_case "REQ-[^"]+' "$ROOT"/bdd/steps/*.sh | cut -d'"' -f2 | sort | uniq -d)"
+duplicate_requirements="$(rg --no-filename -o 'run_case "REQ-[^"]+|check\("REQ-[^"]+' "$ROOT/bdd/steps" | cut -d'"' -f2 | sort | uniq -d)"
 [[ -z "$duplicate_requirements" ]] || {
   printf 'Duplicate requirement executions:\n%s\n' "$duplicate_requirements" >&2
   exit 1
 }
 
-[[ "$(grep -c '^bdd: bdd-provider-free-model-scripts bdd-free-model-refresh$' "$ROOT/Makefile")" == 1 ]]
+[[ "$(grep -c '^bdd: bdd-provider-free-model-scripts bdd-free-model-refresh bdd-upstream-sse$' "$ROOT/Makefile")" == 1 ]]
 printf 'No repeated Compose startup, scenarios, requirement executions, or aggregate suite calls found.\n'

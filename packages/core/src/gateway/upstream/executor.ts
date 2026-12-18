@@ -23,7 +23,7 @@ import { retryDelayAfterNetworkError, retryDelayAfterStatus, shouldFallbackAfter
 import { claudeCodeOauthBetaHeader, claudeCodeOauthRequiredBeta, UpstreamRequestError } from "@ccr/core/gateway/internal/shared";
 import type { ApiKeyLimitUsage, ProviderCredentialRoutingTarget, UpstreamAttempt, UpstreamFailedAttempt, UpstreamFetchResult } from "@ccr/core/gateway/internal/shared";
 import type { RouteTraceObserver } from "@ccr/core/observability/route-trace";
-import { detectSseError } from "@ccr/core/observability/request-log-store";
+import { detectSseError } from "@ccr/core/gateway/request/sse-error";
 import { monotonicNowMs } from "@ccr/core/observability/stream-experience";
 
 const providerCredentialSpilloverThreshold = 0.8;
@@ -1231,8 +1231,9 @@ function isRouteTraceChange(value: RequestRouteTraceChange | undefined): value i
 // instead of a success it cannot parse.
 const IN_STREAM_FAILURE_STATUS = 529;
 
-// After this many buffered bytes, let the streaming pipeline take over.
+// Let the streaming pipeline take over when either inspection limit is reached.
 const STREAM_PEEK_MAX_BYTES = 64 * 1024;
+const STREAM_PEEK_TIMEOUT_MS = 250;
 
 type PeekedUpstreamResponse = {
   response: Response;
@@ -1250,9 +1251,9 @@ type SsePrefixVerdict =
  *
  * Returns the original response untouched when detection is disabled, when the
  * status already conveys the outcome, or when the payload is not an event
- * stream. When the first meaningful frame is a provider error — or the stream
- * ends without producing one — the returned response carries
- * `IN_STREAM_FAILURE_STATUS` and `streamError` explains why.
+ * stream. An explicit provider error or a stream that closes after only
+ * keepalives becomes `IN_STREAM_FAILURE_STATUS`. If inspection times out,
+ * downstream receives the original status and all bytes already read.
  */
 async function peekUpstreamStreamFailure(
   response: Response,
@@ -1276,20 +1277,28 @@ async function peekUpstreamStreamFailure(
   let bufferedBytes = 0;
   let prefix = "";
   let streamError: string | undefined;
-  let settled = false;
+  let pendingRead: Promise<ReadableStreamReadResult<Uint8Array>> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = monotonicNowMs() + STREAM_PEEK_TIMEOUT_MS;
+  const expired = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), STREAM_PEEK_TIMEOUT_MS);
+  });
 
   try {
-    while (!settled) {
-      const { done, value } = await reader.read();
+    while (monotonicNowMs() < deadline) {
+      pendingRead = reader.read();
+      const read = await Promise.race([pendingRead, expired]);
+      if (!read) {
+        break;
+      }
+      pendingRead = undefined;
+      const { done, value } = read;
       if (done) {
-        // The stream closed before a complete event. An empty body is the
-        // failure clients report as a malformed response; a partial-but-present
-        // frame is forwarded rather than second-guessed.
-        const trailing = prefix + decoder.decode();
-        const trailingError = detectSseError(trailing, contentType);
-        if (trailingError !== undefined) {
-          streamError = trailingError;
-        } else if (trailing.trim().length === 0) {
+        // Classify the trailing block without changing the bytes we replay.
+        const trailing = classifySsePrefix(`${prefix}${decoder.decode()}\n\n`, contentType);
+        if (trailing.kind === "error") {
+          streamError = trailing.message;
+        } else if (trailing.kind === "pending") {
           streamError = "upstream returned an empty stream";
         }
         break;
@@ -1303,9 +1312,10 @@ async function peekUpstreamStreamFailure(
       const verdict = classifySsePrefix(prefix, contentType);
       if (verdict.kind === "error") {
         streamError = verdict.message;
-        settled = true;
-      } else if (verdict.kind === "content" || bufferedBytes >= STREAM_PEEK_MAX_BYTES) {
-        settled = true;
+        break;
+      }
+      if (verdict.kind === "content" || bufferedBytes >= STREAM_PEEK_MAX_BYTES) {
+        break;
       }
     }
   } catch (error) {
@@ -1320,6 +1330,8 @@ async function peekUpstreamStreamFailure(
       return { response: responseWithReplayedStream(response, buffered, reader) };
     }
     streamError = formatError(error);
+  } finally {
+    clearTimeout(timer);
   }
 
   if (streamError !== undefined) {
@@ -1327,7 +1339,7 @@ async function peekUpstreamStreamFailure(
     void reader.cancel().catch(() => undefined);
     return { response: inStreamFailureResponse(response, concatChunks(buffered)), streamError };
   }
-  return { response: responseWithReplayedStream(response, buffered, reader) };
+  return { response: responseWithReplayedStream(response, buffered, reader, pendingRead) };
 }
 
 /**
@@ -1375,7 +1387,8 @@ function looksLikeSseContentType(contentType: string | undefined): boolean {
 function responseWithReplayedStream(
   source: Response,
   buffered: Uint8Array[],
-  reader: ReadableStreamDefaultReader<Uint8Array>
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  pendingRead?: Promise<ReadableStreamReadResult<Uint8Array>>
 ): Response {
   let nextBufferedChunk = 0;
   const body = new ReadableStream<Uint8Array>({
@@ -1387,7 +1400,11 @@ function responseWithReplayedStream(
         controller.enqueue(buffered[nextBufferedChunk++]);
         return;
       }
-      const { done, value } = await reader.read();
+      // The deadline can expire while a read is in flight. Consume that read
+      // before requesting another chunk so the first post-deadline chunk is kept.
+      const read = pendingRead ?? reader.read();
+      pendingRead = undefined;
+      const { done, value } = await read;
       if (done) {
         controller.close();
         return;
