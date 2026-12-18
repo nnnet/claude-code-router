@@ -1,0 +1,29 @@
+packages/core/src/gateway/request/sse-error.ts
+  s_e8357ff0ec2e28::t_7aa70656b82901 4,54,106,118-119,121,127
+packages/core/src/gateway/request/sse-lines.ts
+  s_e8357ff0ec2e28::t_1427eff9169141 1-33
+packages/core/src/gateway/request/sse-terminal.ts
+  s_e8357ff0ec2e28::t_ff1444ad704be2 2,84,124,129,138,146-148,157
+packages/core/src/gateway/upstream/executor.ts
+  s_e8357ff0ec2e28::t_0aa6e1bf880c13 27,1352
+packages/core/test/unit/gateway/stream-terminal-error-frame.test.mjs
+  s_e8357ff0ec2e28::t_c6f5a73b0c25fa 7,460-471
+packages/core/test/unit/gateway/upstream-executor.test.mjs
+  s_e8357ff0ec2e28::t_1c3677e0251404 803-806
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "23b213390f7318d4f72b10c255561d2d8936d06c",
+  "prompts": {},
+  "sessions": {
+    "s_e8357ff0ec2e28": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28877-b6ba-71d0-bb5c-b2cc6680e5ff",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "nnnet <21066097+nnnet@users.noreply.github.com>"
+    }
+  }
+}
