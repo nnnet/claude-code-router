@@ -1,0 +1,21 @@
+.github/workflows/catalog-sse-validation.yml
+  s_e8357ff0ec2e28::t_250b1123b2810d 1-62
+.validation/run-checks.py
+  s_e8357ff0ec2e28::t_5c0e557aba7927 1-55
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d0516b879cd14650ca6f3cd80bed24f73524ac4c",
+  "prompts": {},
+  "sessions": {
+    "s_e8357ff0ec2e28": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28877-b6ba-71d0-bb5c-b2cc6680e5ff",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "nnnet <21066097+nnnet@users.noreply.github.com>"
+    }
+  }
+}
