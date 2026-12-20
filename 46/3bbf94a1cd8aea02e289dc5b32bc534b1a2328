@@ -1,0 +1,38 @@
+openspec/specs/openai-codex-catalog/spec.md
+  s_e8357ff0ec2e28::t_0670b9c1c4569f 20
+packages/core/src/agents/local-providers/codex.ts
+  s_e8357ff0ec2e28::t_414c5129faeb33 1,42,249-250,261,274,659,689-709
+  s_e8357ff0ec2e28::t_ca6b5d851c8938 710
+bdd/steps/openai-codex.mjs
+  s_e8357ff0ec2e28::t_ab1d1220543c4f 24-32,57,60,67,70,145-147,149-150,155,187
+  s_e8357ff0ec2e28::t_0670b9c1c4569f 161-178
+packages/core/test/unit/agents/local-agent-provider-codex.test.mjs
+  s_e8357ff0ec2e28::t_4178427d27d232 19-21,24-25,27-30,34-35,38,41,44,64-89
+Makefile
+  s_e8357ff0ec2e28::t_1ef34683dfcfd3 1-31,33-34,36-37,39-42,44,47-50,52,54
+packages/core/src/gateway/request/sse-terminal.ts
+  s_e8357ff0ec2e28::t_414c5129faeb33 67-68
+scripts/get-models-openai-codex.sh
+  s_e8357ff0ec2e28::t_ad419eb067911d 63-68,71-75,102,107,146,150
+  s_e8357ff0ec2e28::t_0670b9c1c4569f 92-97
+packages/core/src/contracts/app.ts
+  s_e8357ff0ec2e28::t_414c5129faeb33 468
+bdd/steps/check-redundancy.sh
+  s_e8357ff0ec2e28::t_ce8dbfc159d6c4 42-48
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "463bbf94a1cd8aea02e289dc5b32bc534b1a2328",
+  "prompts": {},
+  "sessions": {
+    "s_e8357ff0ec2e28": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28877-b6ba-71d0-bb5c-b2cc6680e5ff",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "nnnet <21066097+nnnet@users.noreply.github.com>"
+    }
+  }
+}
