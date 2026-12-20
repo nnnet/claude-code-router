@@ -21,8 +21,15 @@ const secrets = {
 };
 const existingProvider = { name: "Other", id: "other", api_key: secrets.other, models: ["other-v1"] };
 const existingPlugin = { key: "other-plugin", enabled: true };
-const codexUrl = "https://chatgpt.com/backend-api/codex";
-const protocol = "openai_responses";
+const codex = {
+  id: "fixture-codex",
+  kind: "codex",
+  importable: true,
+  name: "Fixture Codex",
+  baseUrl: "https://codex.example/v1",
+  protocol: "openai_responses"
+};
+const nonCodexCandidate = { id: "codex-api", kind: "claude-code", importable: true };
 const calls = [];
 const checks = [];
 let available = true;
@@ -47,20 +54,20 @@ const server = createServer(async (request, response) => {
     let value;
     switch (method) {
       case "getLocalAgentProviderCandidates":
-        value = available ? [{ id: "codex-api", importable: true }] : [];
+        value = available ? [nonCodexCandidate, codex] : [nonCodexCandidate];
         break;
       case "probeLocalAgentProvider":
-        assert.deepEqual(args, [{ id: "codex-api", forceRefresh: calls.at(-2) === "getConfig" }]);
+        assert.deepEqual(args, [{ id: codex.id, forceRefresh: calls.at(-2) === "getConfig" }]);
         value = { candidate: catalog(), catalogSource: catalogResponse === "legacy" ? undefined : catalogResponse };
         break;
       case "getConfig":
         value = config;
         break;
       case "importLocalAgentProvider":
-        assert.deepEqual(args, [{ id: "codex-api", providerNames: ["Other"], forceRefresh: true }]);
+        assert.deepEqual(args, [{ id: codex.id, providerNames: ["Other"], forceRefresh: true }]);
         value = {
           catalogSource: catalogResponse === "legacy" ? undefined : catalogResponse,
-          provider: { ...catalog(), name: "Codex API", baseUrl: codexUrl, protocol, apiKey: "ccr-local-agent-login" },
+          provider: { ...catalog(), name: codex.name, baseUrl: codex.baseUrl, protocol: codex.protocol, apiKey: "ccr-local-agent-login" },
           providerPlugins: pluginTemplates
         };
         break;
@@ -135,21 +142,40 @@ try {
     assertNoSecrets(await run("--apply"));
     assert.deepEqual(config.Providers[0], existingProvider);
     assert.deepEqual(config.Providers[1].models, models);
-    assert.equal(config.Providers[1].type, protocol);
-    assert.equal(config.Providers[1].id, "codex-api");
+    assert.equal(config.Providers[1].type, codex.protocol);
+    assert.equal(config.Providers[1].id, codex.id);
+    assert.equal(config.Providers[1].api_base_url, codex.baseUrl);
     assert.equal(config.preferredProvider, "Other");
-    assert.equal(config.providerPlugins[1].providerName, "Codex API");
-    assert.equal(config.providerPlugins[2].providerName, "codex-api::openai_responses");
+    assert.equal(config.providerPlugins[1].providerName, codex.name);
+    assert.equal(config.providerPlugins[2].providerName, `${codex.id}::${codex.protocol}`);
     const savedPlugins = config.providerPlugins;
     savedPlugins[2].codexOauth.accessToken = secrets.rotated;
     models = ["codex-v1", "codex-v3"];
     assertNoSecrets(await run("--apply"));
-    assert.deepEqual(config.Providers.map((provider) => provider.id), ["other", "codex-api"]);
+    assert.deepEqual(config.Providers.map((provider) => provider.id), ["other", codex.id]);
     assert.deepEqual(config.Providers[1].models, models);
     assert.deepEqual(config.providerPlugins, savedPlugins);
     assertNoSecrets(await run("--apply"));
     assert.equal(calls.filter((method) => method === "importLocalAgentProvider").length, 1);
     assert.equal(calls.filter((method) => method === "saveConfig").length, 2);
+
+    const updated = config;
+    config = structuredClone(updated);
+    Object.assign(config.Providers[1], {
+      id: "legacy-oauth", name: "Legacy provider", api_base_url: "https://legacy.example/v1"
+    });
+    config.providerPlugins[1].providerName = config.Providers[1].name;
+    config.providerPlugins[2].providerName = `${config.Providers[1].id}::${config.Providers[1].type}`;
+    const legacy = structuredClone(config);
+    calls.length = 0;
+    await assert.rejects(run("--apply"), (error) => {
+      assertNoSecrets(error);
+      assert.match(error.stderr, /Требуется миграция/);
+      return true;
+    });
+    assert.deepEqual(calls, ["getLocalAgentProviderCandidates", "getConfig"]);
+    assert.deepEqual(config, legacy);
+    config = updated;
   });
 
   await check("REQ-CODEX-003", async () => {
@@ -158,7 +184,7 @@ try {
     await assert.rejects(run("--apply"), (error) => {
       assertNoSecrets(error);
       assert.equal(error.code, 1);
-      assert.match(error.stderr, /CCR не видит авторизацию Codex/);
+      assert.match(error.stderr, /CCR не вернул единственного авторизованного кандидата Codex/);
       return true;
     });
     assert.deepEqual(calls, ["getLocalAgentProviderCandidates"]);

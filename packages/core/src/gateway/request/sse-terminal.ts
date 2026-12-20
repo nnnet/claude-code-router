@@ -64,8 +64,8 @@ export type SseBoundaryRepair = {
  * Tracks the SSE parse position over a byte stream so a writer can tell whether
  * its next event would start a new event or be appended to a partial one.
  *
- * The field grammar mirrors an SSE client: lines end at `\n` (an optional `\r`
- * is stripped), a blank line dispatches, `:`-prefixed lines are comments, and
+ * Lines end at LF, CRLF or bare CR, including a CRLF split across chunks.
+ * A blank line dispatches, `:`-prefixed lines are comments, and
  * only `event`/`data` fields carry state. Bytes are decoded once, through a
  * `StringDecoder`, so a multibyte character split across chunks is one
  * character and not two broken ones.

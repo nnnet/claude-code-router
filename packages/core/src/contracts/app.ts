@@ -465,6 +465,7 @@ export type LocalAgentProviderKind = "claude-code" | "codex" | "grok" | "kimi" |
 export type LocalAgentProviderStatus = "available" | "locked" | "missing";
 
 export type LocalAgentProviderCandidate = {
+  baseUrl?: string;
   detail?: string;
   id: string;
   importable: boolean;

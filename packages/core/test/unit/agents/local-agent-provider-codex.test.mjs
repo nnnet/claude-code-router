@@ -16,26 +16,32 @@ import { localAgentProviderApiKey } from "@ccr/core/agents/local-providers/share
 
 test("a forced local Codex catalog refresh requires a successful upstream catalog", async (t) => {
   const home = await mkdtemp(path.join(tmpdir(), "ccr-codex-catalog-"));
-  const previousHome = process.env.CCR_INTERNAL_HOME_DIR;
-  const previousNoProxy = process.env.NO_PROXY;
+  const env = ["CCR_INTERNAL_HOME_DIR", "NO_PROXY", "PATH", "CCR_CODEX_CLIENT_VERSION"];
+  const previous = env.map((key) => [key, process.env[key]]);
+  const bin = path.join(home, "bin");
   process.env.CCR_INTERNAL_HOME_DIR = home;
   process.env.NO_PROXY = "chatgpt.com";
+  process.env.PATH = bin;
+  delete process.env.CCR_CODEX_CLIENT_VERSION;
   t.after(async () => {
-    if (previousHome === undefined) delete process.env.CCR_INTERNAL_HOME_DIR;
-    else process.env.CCR_INTERNAL_HOME_DIR = previousHome;
-    if (previousNoProxy === undefined) delete process.env.NO_PROXY;
-    else process.env.NO_PROXY = previousNoProxy;
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     await rm(home, { recursive: true, force: true });
   });
   const codex = path.join(home, ".codex");
+  const cache = path.join(codex, "models_cache.json");
+  await mkdir(bin);
   await mkdir(codex);
   await writeFile(path.join(codex, "auth.json"), JSON.stringify({ tokens: { access_token: "fixture-token" } }));
-  await writeFile(path.join(codex, "models_cache.json"), JSON.stringify({
+  await writeFile(cache, JSON.stringify({
     client_version: "0.171.0", models: [{ slug: "cached-model" }]
   }));
+  let version = "0.171.0";
   let upstream = () => Response.json({ models: [{ slug: "current-model" }] });
   t.mock.method(globalThis, "fetch", async (input) => {
-    assert.equal(String(input), `${codexDefaultBaseUrl}/models?client_version=0.171.0`);
+    assert.equal(String(input), `${codexDefaultBaseUrl}/models?client_version=${version}`);
     return upstream();
   });
 
@@ -55,6 +61,32 @@ test("a forced local Codex catalog refresh requires a successful upstream catalo
   const fallback = await probeLocalAgentProvider({ id: request.id });
   assert.equal(fallback.catalogSource, "local");
   assert.deepEqual(fallback.candidate.models, ["cached-model", "gpt-5-codex"]);
+
+  upstream = () => Response.json({ models: [{ slug: "current-model" }] });
+  await t.test("reports a missing version without a model cache", async () => {
+    await rm(cache);
+    await assert.rejects(probeLocalAgentProvider(request), /Codex client version is unavailable/);
+  });
+  await t.test("rejects a malformed cached version", async () => {
+    await writeFile(cache, JSON.stringify({ client_version: "invalid" }));
+    await assert.rejects(probeLocalAgentProvider(request), /Codex client version is unavailable/);
+  });
+  await t.test("a container can supply its host Codex version without a cache", async () => {
+    await rm(cache);
+    version = "0.179.0";
+    process.env.CCR_CODEX_CLIENT_VERSION = version;
+    try {
+      assert.equal((await probeLocalAgentProvider(request)).catalogSource, "upstream");
+    } finally {
+      delete process.env.CCR_CODEX_CLIENT_VERSION;
+    }
+  });
+  await t.test("an installed CLI supplies its version ahead of older cache metadata", { skip: process.platform === "win32" }, async () => {
+    await writeFile(cache, JSON.stringify({ client_version: "0.171.0" }));
+    version = "0.180.0-rc.1";
+    await writeFile(path.join(bin, "codex"), `#!/bin/sh\nprintf '%s\\n' 'codex-cli ${version}'\n`, { mode: 0o700 });
+    assert.equal((await probeLocalAgentProvider(request)).catalogSource, "upstream");
+  });
 });
 
 test("Codex provider account config includes manual reset meter", () => {

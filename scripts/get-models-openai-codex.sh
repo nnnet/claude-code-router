@@ -58,16 +58,21 @@ rpc() {
     || die "CCR отклонил $method"
 }
 
-codex_id=codex-api
-codex_name='Codex API'
-codex_protocol=openai_responses
-codex_url=https://chatgpt.com/backend-api/codex
 printf '{"method":"getLocalAgentProviderCandidates","args":[]}\n' > "$tmp/request"
 rpc getLocalAgentProviderCandidates "$tmp/request" "$tmp/candidates"
-jq -e --arg id "$codex_id" 'any(.[]; .id == $id and .importable == true)' "$tmp/candidates" >/dev/null 2>&1 \
-  || die 'CCR не видит авторизацию Codex. Проверьте доступ роутера к .codex/auth.json'
+jq -e '
+  [.[] | select(.kind == "codex" and .importable == true)] | select(length == 1) | .[0]
+  | select(.id | type == "string" and length > 0)
+' "$tmp/candidates" > "$tmp/candidate" 2>/dev/null \
+  || die 'CCR не вернул единственного авторизованного кандидата Codex. Проверьте доступ к .codex/auth.json'
+codex_id="$(jq -r '.id' "$tmp/candidate")"
 
 if (( apply )); then
+  jq -e 'all(.name, .protocol, .baseUrl; type == "string" and length > 0)' "$tmp/candidate" >/dev/null \
+    || die 'CCR не вернул реквизиты провайдера Codex. Обновите CCR'
+  codex_name="$(jq -r '.name' "$tmp/candidate")"
+  codex_protocol="$(jq -r '.protocol' "$tmp/candidate")"
+  codex_url="$(jq -r '.baseUrl | sub("/+$"; "")' "$tmp/candidate")"
   printf '{"method":"getConfig","args":[]}\n' > "$tmp/request"
   rpc getConfig "$tmp/request" "$tmp/config"
   jq -e --arg url "$codex_url" --arg protocol "$codex_protocol" '
@@ -84,16 +89,22 @@ else
 fi
 
 if (( apply && count == 0 )); then
+  jq -e '
+    [.Providers[] | .name, ((.id // .name) + "::" + (.type // .protocol // ""))] as $bindings
+    | any(.providerPlugins[]? | objects;
+        .codexOauth.required == true and (.providerName as $binding | $bindings | index($binding) != null))
+    | not
+  ' "$tmp/config" >/dev/null 2>&1 || die 'в CCR уже есть OAuth-провайдер Codex с другими реквизитами. Требуется миграция'
   jq -c --arg id "$codex_id" --arg name "$codex_name" '
     [.Providers[] | select(.id == $id or .name == $name)] as $conflicts
     | if ($conflicts | length) > 0 then error("provider id or name in use")
       else {method:"importLocalAgentProvider",args:[{id:$id,providerNames:[.Providers[].name],forceRefresh:true}]} end
-  ' "$tmp/config" > "$tmp/request" 2>/dev/null || die 'имя Codex API или id codex-api уже занят другим провайдером'
+  ' "$tmp/config" > "$tmp/request" 2>/dev/null || die 'имя или id из кандидата Codex уже используется провайдером с другими реквизитами'
   rpc importLocalAgentProvider "$tmp/request" "$tmp/import"
   jq -e '.catalogSource == "upstream"' "$tmp/import" >/dev/null \
     || die 'CCR не подтвердил получение каталога напрямую от Codex'
   jq -e --arg name "$codex_name" --arg protocol "$codex_protocol" --arg url "$codex_url" '
-    .provider | select(.name == $name and .protocol == $protocol and .baseUrl == $url)
+    .provider | select(.name == $name and .protocol == $protocol and (.baseUrl | sub("/+$"; "")) == $url)
   ' "$tmp/import" > "$tmp/catalog" 2>/dev/null || die 'CCR вернул неожиданные параметры OAuth-провайдера Codex'
 else
   jq -nc --arg id "$codex_id" --argjson apply "$apply" \
@@ -132,11 +143,11 @@ if (( apply )); then
       | .preferredProvider = (if (.preferredProvider // "") == "" then $provider.name else .preferredProvider end)
     ' "$tmp/config" > "$tmp/next" 2>/dev/null || die 'не удалось собрать конфигурацию Codex OAuth'
   else
-    jq -e --slurpfile matches "$tmp/matches" --slurpfile models "$tmp/models" '
+    jq -e --arg protocol "$codex_protocol" --slurpfile matches "$tmp/matches" --slurpfile models "$tmp/models" '
       $matches[0][0] as $match
       | ($match.value.id // $match.value.name) as $identity
       | if any((.providerPlugins // [])[] | objects; .codexOauth.required == true and
-               (.providerName == $match.value.name or .providerName == ($identity + "::openai_responses")))
+               (.providerName == $match.value.name or .providerName == ($identity + "::" + $protocol)))
         then .Providers[$match.key] += $models[0]
         else error("saved provider has no Codex OAuth plugin") end
     ' "$tmp/config" > "$tmp/next" 2>/dev/null || die 'существующий провайдер Codex не привязан к OAuth'

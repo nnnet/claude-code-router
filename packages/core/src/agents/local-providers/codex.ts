@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import type {
@@ -38,8 +39,7 @@ export const codexDefaultBaseUrl = "https://chatgpt.com/backend-api/codex";
 
 const codexAccountBaseUrl = "https://chatgpt.com/backend-api";
 const codexDefaultModels = ["gpt-5-codex"];
-// Use a supported Codex CLI version when CCR has the login but no model cache.
-const codexDefaultCatalogClientVersion = "0.174.0";
+const codexIdentity = { id: "codex-api", name: "Codex API", protocol: "openai_responses" } as const;
 const codexProbeTimeoutMs = 8_000;
 
 export type LocalAgentModelCatalog = {
@@ -246,20 +246,19 @@ export function codexCandidate(): LocalAgentProviderCandidate {
   const catalog = readCodexLocalModelCatalog();
   if (auth?.refreshToken || auth?.accessToken) {
     return {
+      ...codexIdentity,
+      baseUrl: codexDefaultBaseUrl,
       detail: "ChatGPT login detected. Click Import to add it as a gateway provider.",
-      id: "codex-api",
       importable: true,
       kind: "codex",
       modelDisplayNames: catalog.modelDisplayNames,
       modelMetadata: catalog.modelMetadata,
       models: catalog.models,
-      name: "Codex API",
-      protocol: "openai_responses",
       sourceFile: auth.sourceFile,
       status: "available"
     };
   }
-  return missingCandidate("codex", "codex-api", "Codex API", "openai_responses", catalog.models, catalog.modelDisplayNames);
+  return missingCandidate("codex", codexIdentity.id, codexIdentity.name, codexIdentity.protocol, catalog.models, catalog.modelDisplayNames);
 }
 
 export async function importCodexProvider(
@@ -272,7 +271,7 @@ export async function importCodexProvider(
     throw new Error("Codex login token was not found.");
   }
   const { candidate: probedCandidate, catalogSource } = await codexCandidateWithProbedModels(candidate, forceRefresh);
-  const provider = providerPayload(probedCandidate, uniqueProviderName(providerNames, "Codex API"), codexDefaultBaseUrl, codexProviderAccountConfig());
+  const provider = providerPayload(probedCandidate, uniqueProviderName(providerNames, probedCandidate.name), codexDefaultBaseUrl, codexProviderAccountConfig());
   return {
     candidate: probedCandidate,
     catalogSource,
@@ -656,11 +655,8 @@ async function fetchCodexModelCatalog(): Promise<LocalAgentModelCatalog> {
     throw new Error("Codex access token was not found.");
   }
 
-  const cachedVersion = readString(readCodexModelCache()?.client_version) ?? "";
   const url = new URL(`${codexDefaultBaseUrl}/models`);
-  url.searchParams.set("client_version", /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(cachedVersion)
-    ? cachedVersion
-    : codexDefaultCatalogClientVersion);
+  url.searchParams.set("client_version", await resolveCodexCatalogClientVersion());
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), codexProbeTimeoutMs);
   try {
@@ -688,6 +684,28 @@ async function fetchCodexModelCatalog(): Promise<LocalAgentModelCatalog> {
   } finally {
     clearTimeout(timer);
   }
+}
+
+function validCodexClientVersion(value: unknown): string | undefined {
+  const version = readString(value);
+  return version && /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version) ? version : undefined;
+}
+
+async function resolveCodexCatalogClientVersion(): Promise<string> {
+  const configured = validCodexClientVersion(process.env.CCR_CODEX_CLIENT_VERSION);
+  if (configured) {
+    return configured;
+  }
+  const installed = await new Promise<string | undefined>((resolve) => {
+    execFile("codex", ["--version"], { timeout: 1_000, maxBuffer: 4096, windowsHide: true }, (error, stdout) => {
+      resolve(error ? undefined : validCodexClientVersion(stdout.trim().match(/^codex(?:-cli)?\s+(\S+)$/)?.[1]));
+    });
+  });
+  const version = installed ?? validCodexClientVersion(readCodexModelCache()?.client_version);
+  if (!version) {
+    throw new Error("Codex client version is unavailable. Provide models_cache.json or set CCR_CODEX_CLIENT_VERSION to the installed Codex version.");
+  }
+  return version;
 }
 
 function codexProviderProbe(candidate: LocalAgentProviderCandidate) {

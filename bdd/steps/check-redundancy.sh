@@ -39,5 +39,11 @@ duplicate_requirements="$(rg --no-filename -o 'run_case "REQ-[^"]+|check\("REQ-[
   exit 1
 }
 
-[[ "$(grep -c '^bdd: bdd-provider-free-model-scripts bdd-free-model-refresh bdd-upstream-sse bdd-openai-codex$' "$ROOT/Makefile")" == 1 ]]
+aggregate="$(env -u MAKEFLAGS -u MFLAGS make --no-print-directory -n -C "$ROOT" bdd)"
+for action in provider-free-model-scripts.sh free-model-refresh.sh upstream-sse-fallback.mjs openai-codex.mjs 'await buildCoreServer()'; do
+  [[ "$(grep -Fc "$action" <<< "$aggregate")" == 1 ]] || {
+    printf 'BDD must run %s once\n' "$action" >&2
+    exit 1
+  }
+done
 printf 'No repeated Compose startup, scenarios, requirement executions, or aggregate suite calls found.\n'

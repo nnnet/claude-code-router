@@ -1,27 +1,57 @@
-.PHONY: bdd bdd-provider-free-model-scripts bdd-free-model-refresh bdd-upstream-sse bdd-openai-codex build-bdd-upstream-sse smoke-provider-free-models-live smoke-openai-codex-live acceptance-redundancy spec-coverage openspec-validate
+.DEFAULT_GOAL := bdd
 
-bdd: bdd-provider-free-model-scripts bdd-free-model-refresh bdd-upstream-sse bdd-openai-codex
+bdd_suites := provider-free-model-scripts free-model-refresh upstream-sse openai-codex
+smoke_suites := provider-free-models openai-codex
+suite_args := $(sort $(bdd_suites) $(smoke_suites))
+gates := acceptance-redundancy spec-coverage openspec-validate
+requested_suites := $(filter $(suite_args),$(MAKECMDGOALS))
+requested_commands := $(filter bdd smoke,$(MAKECMDGOALS))
 
-bdd-provider-free-model-scripts:
+ifneq ($(requested_suites),)
+ifneq ($(words $(requested_commands)),1)
+$(error Specify suite arguments with exactly one of bdd or smoke)
+endif
+allowed_suites := $($(requested_commands)_suites)
+ifneq ($(filter-out $(allowed_suites),$(requested_suites)),)
+$(error Unsupported suite for $(requested_commands): $(filter-out $(allowed_suites),$(requested_suites)))
+endif
+endif
+
+ifneq ($(filter smoke,$(MAKECMDGOALS)),)
+ifneq ($(words $(requested_suites)),1)
+$(error Usage: make smoke SUITE, where SUITE is one of $(smoke_suites))
+endif
+endif
+
+selected_bdd := $(if $(requested_suites),$(requested_suites),$(bdd_suites))
+
+.PHONY: bdd smoke build $(suite_args) $(gates)
+
+bdd: $(if $(filter upstream-sse,$(selected_bdd)),build)
+ifneq ($(filter provider-free-model-scripts,$(selected_bdd)),)
 	@./bdd/steps/provider-free-model-scripts.sh
-
-bdd-free-model-refresh:
+endif
+ifneq ($(filter free-model-refresh,$(selected_bdd)),)
 	@./bdd/steps/free-model-refresh.sh
-
-bdd-upstream-sse: build-bdd-upstream-sse
+endif
+ifneq ($(filter upstream-sse,$(selected_bdd)),)
 	@node bdd/steps/upstream-sse-fallback.mjs
+endif
+ifneq ($(filter openai-codex,$(selected_bdd)),)
+	@node bdd/steps/openai-codex.mjs
+endif
 
-build-bdd-upstream-sse:
+build:
 	@node --input-type=module -e 'import { buildCoreServer } from "./build/esbuild.config.mjs"; await buildCoreServer();'
 
-smoke-provider-free-models-live:
-	@./bdd/steps/provider-free-models-live-smoke.sh
-
-bdd-openai-codex:
-	@node bdd/steps/openai-codex.mjs
-
-smoke-openai-codex-live: build-bdd-upstream-sse
+smoke: $(if $(filter openai-codex,$(requested_suites)),build)
+ifeq ($(requested_suites),openai-codex)
 	@node tests/system/openai-codex-live.mjs
+else ifeq ($(requested_suites),provider-free-models)
+	@./bdd/steps/provider-free-models-live-smoke.sh
+endif
+
+provider-free-model-scripts free-model-refresh upstream-sse openai-codex provider-free-models:
 
 acceptance-redundancy:
 	@./bdd/steps/check-redundancy.sh
