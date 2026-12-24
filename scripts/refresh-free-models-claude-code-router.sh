@@ -2,6 +2,7 @@
 # Синхронизирует бесплатные модели с claude-code-router. Единственный источник
 # model data — соседние get-free-models-<platform>.sh команды.
 set -Eeuo pipefail
+set +x
 umask 077
 
 info() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
@@ -20,8 +21,10 @@ Options:
 
 Environment:
   CCR_URL, CCR_COMPOSE_SERVICE, CCR_PROJECT_DIR, CCR_BACKUP_DIR
+  CCR_WEB_AUTH_TOKEN, CCR_RESTART_MODE=compose|gateway
   CCR_DRY_RUN=1, CCR_SKIP_POOL=1, CCR_POOL_ALLOW_DUPLICATES=1
   CCR_POOL_ENV_PREFIX_<PLATFORM>, CCR_POOL_LIMITS_<PLATFORM>
+  OLLAMA_BASE_URL, OLLAMA_CCR_BASE_URL, LMSTUDIO_BASE_URL, LMSTUDIO_CCR_BASE_URL
 EOF
 }
 
@@ -47,6 +50,8 @@ SCRIPT_DIR="${CCR_FREE_MODELS_SCRIPT_DIR:-$DEFAULT_SCRIPT_DIR}"
 PROJECT_DIR="${CCR_PROJECT_DIR:-$(cd "$DEFAULT_SCRIPT_DIR/.." && pwd)}"
 CCR_URL="${CCR_URL:-http://127.0.0.1:3458}"
 COMPOSE_SERVICE="${CCR_COMPOSE_SERVICE:-ccr}"
+RESTART_MODE="${CCR_RESTART_MODE:-compose}"
+[[ "$RESTART_MODE" == compose || "$RESTART_MODE" == gateway ]] || die 'CCR_RESTART_MODE: ожидается compose или gateway'
 BACKUP_DIR="${CCR_BACKUP_DIR:-$PROJECT_DIR/.ccr-config-backups}"
 SKIP_POOL="${CCR_SKIP_POOL:-0}"
 ALLOW_DUP="${CCR_POOL_ALLOW_DUPLICATES:-0}"
@@ -70,6 +75,22 @@ platform_metadata() {
       jq -nc '{platform:"teamorouter",upper:"TEAMOROUTER",name:"TeamoRouter",host:"teamorouter.com",base_url:"https://api.teamorouter.com/v1",key_prefix:"TEAMOROUTER_API_KEY",limits:{rpd:50}}' ;;
     kilo)
       jq -nc '{platform:"kilo",upper:"KILO",name:"Kilo Gateway",host:"kilo.ai",base_url:"https://ai-gateway.kilo.ai/api/v1",key_prefix:"KILO_API_KEY",limits:{}}' ;;
+    ollama|lmstudio)
+      local platform="$1" upper name port discovery_env router_env base override=false
+      case "$platform" in
+        ollama) upper=OLLAMA; name=Ollama; port=11434 ;;
+        lmstudio) upper=LMSTUDIO; name='LM Studio'; port=1234 ;;
+      esac
+      discovery_env="${upper}_BASE_URL"
+      router_env="${upper}_CCR_BASE_URL"
+      [[ -z "${!router_env:-}" ]] || override=true
+      base="${!router_env:-${!discovery_env:-http://127.0.0.1:$port}}"
+      base="${base%/}"
+      base="${base%/v1}/v1"
+      [[ "$base" =~ ^https?://[^/?#[:space:]@]+(/[^?#[:space:]]*)?$ ]] || die "некорректный $router_env или $discovery_env"
+      jq -nc --arg platform "$platform" --arg upper "$upper" --arg name "$name" --arg base "$base" \
+        --argjson override "$override" '{platform:$platform,upper:$upper,name:$name,base_url:$base,
+                                        override_url:$override,local:true,key_prefix:($upper+"_API_KEY"),limits:{}}' ;;
     *) return 1 ;;
   esac
 }
@@ -108,7 +129,7 @@ done
 for cmd in jq curl; do
   command -v "$cmd" >/dev/null 2>&1 || die "не найдена команда: $cmd"
 done
-if [[ -z "$LOCAL_CONFIG_INPUT" ]]; then
+if [[ -z "$LOCAL_CONFIG_INPUT" && "$RESTART_MODE" == compose ]]; then
   command -v docker >/dev/null 2>&1 || die "не найдена команда: docker"
   [[ -f "$PROJECT_DIR/docker-compose.yml" ]] || die "нет docker-compose.yml в $PROJECT_DIR"
 fi
@@ -122,7 +143,8 @@ wait_for_ccr() {
   return 1
 }
 
-TOKEN=""
+TOKEN="${CCR_WEB_AUTH_TOKEN:-}"
+unset CCR_WEB_AUTH_TOKEN
 ccr_rpc() {
   local method="$1" params_file="${2:-}" body="$TMP/rpc-request.json"
   if [[ -n "$params_file" ]]; then
@@ -130,8 +152,8 @@ ccr_rpc() {
   else
     jq -nc --arg method "$method" '{method:$method,args:[]}' > "$body"
   fi
-  curl -fsS --max-time 60 -X POST "$CCR_URL/api/ccr/rpc" \
-    -H "x-ccr-web-auth: $TOKEN" -H 'content-type: application/json' --data-binary @"$body"
+  curl --disable -fsS --max-time 60 -X POST "${CCR_URL%/}/api/ccr/rpc" \
+    -H "@$TMP/rpc-headers" --data-binary @"$body"
 }
 
 if [[ -n "$LOCAL_CONFIG_INPUT" ]]; then
@@ -139,15 +161,21 @@ if [[ -n "$LOCAL_CONFIG_INPUT" ]]; then
   cp "$LOCAL_CONFIG_INPUT" "$TMP/config.json"
 else
   cd "$PROJECT_DIR"
-  service_state="$(docker compose ps --format '{{.State}}' "$COMPOSE_SERVICE" 2>/dev/null || true)"
-  if [[ "$service_state" != "running" ]]; then
-    info "Сервис $COMPOSE_SERVICE не запущен — поднимаю один раз"
-    docker compose up -d "$COMPOSE_SERVICE"
+  if [[ "$RESTART_MODE" == compose ]]; then
+    service_state="$(docker compose ps --format '{{.State}}' "$COMPOSE_SERVICE" 2>/dev/null || true)"
+    if [[ "$service_state" != "running" ]]; then
+      info "Сервис $COMPOSE_SERVICE не запущен — поднимаю один раз"
+      docker compose up -d "$COMPOSE_SERVICE"
+    fi
   fi
   wait_for_ccr || die "$CCR_URL не отвечает"
-  location="$(curl -fsS -i --max-time 5 "$CCR_URL/" 2>/dev/null | tr -d '\r' | awk 'tolower($1)=="location:" {print $2}')"
-  TOKEN="$(printf '%s' "$location" | sed -n 's/.*ccr_web_token=\([^&]*\).*/\1/p')"
-  [[ -n "$TOKEN" ]] || die "не удалось получить web-токен из $CCR_URL/"
+  if [[ -z "$TOKEN" ]]; then
+    location="$(curl -fsS -i --max-time 5 "$CCR_URL/" 2>/dev/null | tr -d '\r' | awk 'tolower($1)=="location:" {print $2}')"
+    TOKEN="$(printf '%s' "$location" | sed -n 's/.*ccr_web_token=\([^&]*\).*/\1/p')"
+  fi
+  [[ -n "$TOKEN" && "$TOKEN" != *$'\r'* && "$TOKEN" != *$'\n'* ]] || die 'задайте корректный CCR_WEB_AUTH_TOKEN'
+  printf 'x-ccr-web-auth: %s\ncontent-type: application/json\n' "$TOKEN" > "$TMP/rpc-headers"
+  unset TOKEN
   ccr_rpc getConfig > "$TMP/rpc-config.json" || die "getConfig не выполнился"
   jq -e '.value' "$TMP/rpc-config.json" > "$TMP/config.json" || die "getConfig вернул ответ без value"
 fi
@@ -196,7 +224,18 @@ collect_credentials() {
   fi
 }
 
+provider_match='def matches($provider; $m):
+  if $m.local then
+    $provider.id == $m.platform or
+    any(($provider.api_base_url // $provider.baseUrl // ""), ($provider.capabilities[]?.baseUrl // "");
+        (sub("/+$"; "") | sub("/v1$"; "")) == ($m.base_url | sub("/v1$"; "")))
+  else
+    ((($provider.api_base_url // "") + " " + (($provider.capabilities // []) | map(.baseUrl // "") | join(" ")))
+     | contains($m.host))
+  end;'
+
 cp "$TMP/config.json" "$TMP/config.next.json"
+synced_platforms=()
 for platform in "${PLATFORMS[@]}"; do
   tool="$SCRIPT_DIR/get-free-models-$platform.sh"
   metadata="$TMP/meta-$platform.json"
@@ -206,28 +245,47 @@ for platform in "${PLATFORMS[@]}"; do
   platform_metadata "$platform" > "$metadata"
   printf '\n'
   info "$platform: каталог через ${tool##*/}"
-  "$tool" --format table
-  "$tool" --format json-ids --sort total,active,ctx > "$ids"
-  "$tool" --format sizes > "$sizes" 2> "$TMP/sizes-$platform.stderr"
+  if jq -e '.local == true' "$metadata" >/dev/null; then
+    if "$tool" --format json-ids > "$ids"; then
+      jq -r '.[]' "$ids"
+    else
+      status=$?
+      if [[ -z "$PLATFORM_LIST" && "$status" == 3 ]]; then
+        warn "$platform: пропускаю недоступный или пустой локальный каталог"
+        continue
+      fi
+      die "$platform: не удалось получить локальный каталог"
+    fi
+    printf '{}\n' > "$sizes"
+  else
+    "$tool" --format table
+    "$tool" --format json-ids --sort total,active,ctx > "$ids"
+    "$tool" --format sizes > "$sizes" 2> "$TMP/sizes-$platform.stderr"
+  fi
   jq -e 'type == "array" and length > 0 and all(.[]; type == "string" and length > 0)' "$ids" >/dev/null \
     || die "$platform: json-ids не содержит непустой массив"
   jq -e 'type == "object"' "$sizes" >/dev/null || die "$platform: sizes не является JSON-объектом"
   collect_credentials "$platform" "$metadata" "$credentials"
-  jq --slurpfile meta "$metadata" --slurpfile ids "$ids" --slurpfile pool "$credentials" '
+  jq --slurpfile meta "$metadata" --slurpfile ids "$ids" --slurpfile pool "$credentials" "$provider_match"'
     ($meta[0]) as $m | ($ids[0]) as $models | ($pool[0]) as $credentials
     | ("env-free-models-" + $m.platform + "-") as $managed_prefix
-    | def matches($provider):
-        (((($provider.api_base_url // "") + " " + (($provider.capabilities // []) | map(.baseUrl // "") | join(" "))) | contains($m.host)));
-    def capabilities:
-        [{baseUrl:$m.base_url,endpoint:($m.base_url + "/chat/completions"),source:"configured",type:"openai_chat_completions"}];
+    | def capability($base):
+        {baseUrl:$base,endpoint:($base + "/chat/completions"),source:"configured",type:"openai_chat_completions"};
     def reconcile($provider):
-        $provider
-        | .api_base_url = $m.base_url
+        (if $m.local and ($m.override_url | not) then
+          ($provider.api_base_url // $provider.baseUrl // $m.base_url | sub("/+$"; "") | sub("/v1$"; "") + "/v1")
+        else $m.base_url end) as $base
+        | capability($base) as $chat
+        | $provider
+        | .api_base_url = $base
         | .id = (.id // $m.platform)
         | .name = (.name // $m.name)
-        | .type = (.type // "openai_chat_completions")
-        | .capabilities = (if ((.capabilities // []) | length) > 0 then .capabilities else capabilities end)
+        | .type = (if $m.local then $chat.type else (.type // $chat.type) end)
+        | .capabilities = (if $m.local then [$chat] + [(.capabilities // [])[] | select(.type != $chat.type)]
+                           elif ((.capabilities // []) | length) > 0 then .capabilities else [$chat] end)
         | .models = $models
+        | if $m.local and ((.api_key // "") == "") and ((.credentials // []) | length) == 0
+          then .api_key = "local-no-auth" else . end
         | if ($credentials | length) > 0 then
             .credentials = (((.credentials // []) | map(select(
               ((.id // "") | startswith($managed_prefix) | not)
@@ -235,23 +293,37 @@ for platform in "${PLATFORMS[@]}"; do
             ))) + $credentials)
             | .api_key = $credentials[0].api_key
           else . end;
-    (.Providers | map(matches(.)) | index(true)) as $index
+    [.Providers | to_entries[] | select(matches(.value; $m)) | .key] as $matches
+    | if $m.local and ($matches | length) > 1 then error("ambiguous local provider") else . end
+    | $matches[0] as $index
     | if $index == null then
         .Providers += [reconcile({api_base_url:$m.base_url,id:$m.platform,models:[],name:$m.name,type:"openai_chat_completions"})]
       else .Providers[$index] = reconcile(.Providers[$index]) end
   ' "$TMP/config.next.json" > "$TMP/config.updated.json"
   mv "$TMP/config.updated.json" "$TMP/config.next.json"
+  synced_platforms+=("$platform")
   info "$platform: моделей $(jq 'length' "$ids")"
 done
 
+if (( ${#synced_platforms[@]} == 0 )); then
+  info 'Нет доступных платформ для обновления'
+  exit 0
+fi
+
+verify_models() {
+  local config="$1" platform actual expected
+  for platform in "${synced_platforms[@]}"; do
+    expected="$(jq -c . "$TMP/ids-$platform.json")"
+    actual="$(jq -c --slurpfile meta "$TMP/meta-$platform.json" "$provider_match"'
+      [$meta[0] as $m | .Providers[] | select(matches(.; $m)) | .models][0]
+    ' "$config")"
+    [[ "$actual" == "$expected" ]] || die "$platform: список моделей не совпал с discovery-выводом"
+  done
+}
+
 jq -e 'type == "object" and (.Providers | type) == "array" and all(.Providers[]; (.models | type) == "array")' \
   "$TMP/config.next.json" >/dev/null || die "после агрегации получился некорректный конфиг"
-for platform in "${PLATFORMS[@]}"; do
-  host="$(jq -r '.host' "$TMP/meta-$platform.json")"
-  expected="$(jq -c . "$TMP/ids-$platform.json")"
-  actual="$(jq -c --arg host "$host" '[.Providers[] | select((((.api_base_url // "") + " " + ((.capabilities // []) | map(.baseUrl // "") | join(" "))) | contains($host))) | .models][0]' "$TMP/config.next.json")"
-  [[ "$actual" == "$expected" ]] || die "$platform: итоговый список моделей не совпал с discovery-выводом"
-done
+verify_models "$TMP/config.next.json"
 
 mkdir -p "$BACKUP_DIR"
 backup="$BACKUP_DIR/config-$(date +%Y%m%d-%H%M%S).json"
@@ -273,15 +345,16 @@ ccr_rpc saveConfig "$TMP/config.next.json" > "$TMP/rpc-save.json" || die "saveCo
 jq -e '.ok == true' "$TMP/rpc-save.json" >/dev/null || die "saveConfig вернул ошибку (бэкап: $backup)"
 ccr_rpc getConfig > "$TMP/rpc-verify.json" || die "проверочный getConfig не выполнился"
 jq -e '.value' "$TMP/rpc-verify.json" > "$TMP/config.saved.json" || die "проверочный getConfig не вернул value"
-for platform in "${PLATFORMS[@]}"; do
-  host="$(jq -r '.host' "$TMP/meta-$platform.json")"
-  expected="$(jq -c . "$TMP/ids-$platform.json")"
-  actual="$(jq -c --arg host "$host" '[.Providers[] | select((((.api_base_url // "") + " " + ((.capabilities // []) | map(.baseUrl // "") | join(" "))) | contains($host))) | .models][0]' "$TMP/config.saved.json")"
-  [[ "$actual" == "$expected" ]] || die "$platform: сохранённый список моделей не прошёл проверку"
-done
-info "Перезапускаю $COMPOSE_SERVICE один раз"
-docker compose restart "$COMPOSE_SERVICE"
+verify_models "$TMP/config.saved.json"
+if [[ "$RESTART_MODE" == gateway ]]; then
+  info 'Перезапускаю активный шлюз CCR через RPC'
+  ccr_rpc restartGateway > "$TMP/rpc-restart.json" || die "restartGateway не выполнился (бэкап: $backup)"
+  jq -e '.ok == true' "$TMP/rpc-restart.json" >/dev/null || die "CCR не подтвердил запуск шлюза (бэкап: $backup)"
+else
+  info "Перезапускаю $COMPOSE_SERVICE один раз"
+  docker compose restart "$COMPOSE_SERVICE"
+  docker compose ps --format 'table {{.Service}}\t{{.State}}\t{{.Status}}' "$COMPOSE_SERVICE"
+fi
 wait_for_ccr || die "после restart $CCR_URL не отвечает (бэкап: $backup)"
-docker compose ps --format 'table {{.Service}}\t{{.State}}\t{{.Status}}' "$COMPOSE_SERVICE"
 printf '\n'
 info "Готово. Веб-интерфейс: $CCR_URL/"

@@ -185,6 +185,8 @@ case_local_symlinks() {
     get-free-models-orcarouter.sh \
     get-free-models-teamorouter.sh \
     get-free-models-kilo.sh \
+    get-free-models-ollama.sh \
+    get-free-models-lmstudio.sh \
     refresh-free-models-claude-code-router.sh; do
     [[ -L "$HOME/.local/bin/$name" ]]
     target="$(readlink -f "$HOME/.local/bin/$name")"
@@ -196,9 +198,14 @@ case_local_symlinks() {
   [[ ! -e "$HOME/.local/bin/refresh-free-models.sh" ]]
 }
 
+case_local_catalogs() {
+  node "$ROOT/bdd/steps/local-model-refresh.mjs" "$ROOT" "$TMP_ROOT" "$DOUBLES"
+}
+
 run_case "REQ-FMR-001" "Выбор платформ" case_platform_selection
 run_case "REQ-FMR-002" "Строгое делегирование" case_strict_delegation
 run_case "REQ-FMR-003" "Reconciliation провайдеров" case_provider_reconciliation
 run_case "REQ-FMR-004" "Безопасные credentials" case_credentials
 run_case "REQ-FMR-005" "Fail-fast до применения" case_fail_fast
 run_case "REQ-FMR-006" "Локальные симлинки" case_local_symlinks
+run_case "REQ-FMR-007" "Локальные каталоги Ollama и LM Studio" case_local_catalogs
