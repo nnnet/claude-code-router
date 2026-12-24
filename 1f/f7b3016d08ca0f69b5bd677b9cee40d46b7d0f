@@ -1,0 +1,31 @@
+bdd/steps/provider-free-model-scripts.sh
+  s_e8357ff0ec2e28::t_533104e3e60922 217-222
+scripts/free-models-provider-common.sh
+  s_e8357ff0ec2e28::t_aa0b36be483613 526,531-536,538-540
+  s_e8357ff0ec2e28::t_533104e3e60922 549-550,566
+  s_e8357ff0ec2e28::t_683794fa8d6ccd 530,541-548,551-565,567
+  s_e8357ff0ec2e28::t_70594bcbb9b1e0 94,115-116,176-179,671-674
+scripts/get-free-models-openrouter.sh
+  s_e8357ff0ec2e28::t_4ff48551f56811 62,83-84,145-148,601-613,622-629,817-820
+  s_e8357ff0ec2e28::t_aa0b36be483613 874
+openspec/specs/provider-free-model-scripts/spec.md
+  s_e8357ff0ec2e28::t_533104e3e60922 46-47
+scripts/refresh-free-models-claude-code-router.sh
+  s_e8357ff0ec2e28::t_f127b27e39646c 132-149,190-194
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1ff7b3016d08ca0f69b5bd677b9cee40d46b7d0f",
+  "prompts": {},
+  "sessions": {
+    "s_e8357ff0ec2e28": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28877-b6ba-71d0-bb5c-b2cc6680e5ff",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "nnnet <21066097+nnnet@users.noreply.github.com>"
+    }
+  }
+}
