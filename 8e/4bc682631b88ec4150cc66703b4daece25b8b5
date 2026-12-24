@@ -1,0 +1,35 @@
+bdd/steps/local-model-refresh.mjs
+  s_e8357ff0ec2e28::t_2cee9b93bab47f 1-99
+scripts/get-free-models-ollama.sh
+  s_e8357ff0ec2e28::t_f5df6be75e76dc 1-3
+scripts/get-free-models-lmstudio.sh
+  s_e8357ff0ec2e28::t_f5df6be75e76dc 1-3
+scripts/local-models-provider-common.sh
+  s_e8357ff0ec2e28::t_f5df6be75e76dc 1-63,65-66,68,71-104
+  s_e8357ff0ec2e28::t_b60310ba1e205e 64,67,69-70
+openspec/specs/free-model-refresh/spec.md
+  s_e8357ff0ec2e28::t_b60310ba1e205e 20,41,53-61
+bdd/features/free-model-refresh.feature
+  s_e8357ff0ec2e28::t_b60310ba1e205e 39-43
+scripts/refresh-free-models-claude-code-router.sh
+  s_e8357ff0ec2e28::t_3ea5a8167df28d 5,24,27,53-54,78-93,132,146-147,155-156,164-169,172-178
+  s_e8357ff0ec2e28::t_0b3a3d20cfbc7b 227-236,238,248-264,269,272-273,275-280,283-285,287-288,296-298,304,308-323,326,348-357
+bdd/steps/free-model-refresh.sh
+  s_e8357ff0ec2e28::t_2cee9b93bab47f 188-189,201-204,211
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8e4bc682631b88ec4150cc66703b4daece25b8b5",
+  "prompts": {},
+  "sessions": {
+    "s_e8357ff0ec2e28": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28877-b6ba-71d0-bb5c-b2cc6680e5ff",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "nnnet <21066097+nnnet@users.noreply.github.com>"
+    }
+  }
+}
