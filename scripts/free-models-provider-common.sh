@@ -91,7 +91,7 @@ esac
 FORMAT="table"
 LIMIT=0
 SORT_SPEC="total,active,ctx"
-WITH_ENDPOINTS=0
+WITH_ENDPOINTS=auto
 ENDPOINTS_CONCURRENCY=4
 
 # --- Helpers -----------------------------------------------------------------
@@ -112,7 +112,8 @@ Options:
                                Prefix with + for ascending, - for descending (default).
                                Numeric keys default to descending, id defaults to ascending.
                                Example: --sort +ctx,-total,active
-  --with-endpoints             Fetch per-provider endpoint metrics (latency, throughput, uptime)
+  --with-endpoints             Fetch endpoint metrics (default for table and json)
+  --without-endpoints          Skip endpoint metrics
   --endpoints-concurrency N    Max parallel endpoint requests (default: 4)
   --cache-dir DIR              Cache directory (default: \$XDG_CACHE_HOME/${PROVIDER})
   --max-age SECONDS            Catalog cache TTL in seconds (default: 86400)
@@ -170,6 +171,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --with-endpoints)
       WITH_ENDPOINTS=1
+      shift
+      ;;
+    --without-endpoints)
+      WITH_ENDPOINTS=0
       shift
       ;;
     --endpoints-concurrency)
@@ -518,19 +523,48 @@ render_table() {
 
 # --- Endpoint metrics --------------------------------------------------------
 
-# The three providers do not expose an OpenRouter-equivalent public endpoint
-# health API. Preserve the schema and report measurements as unknown.
+# Use measurements published in the model catalog when available.
 fetch_all_endpoints() {
   local ids_json="$1"
   local output_file="$2"
-  jq 'map({key: ., value: {
-        latency_ms: null,
-        throughput_tps: null,
-        uptime_pct: null,
+  local catalog_metrics model encoded payload cache tmp
+  jq --argjson ids "$ids_json" '
+      def reported($field): [.[$field], .top_provider[$field], .metrics[$field]] | map(numbers) | first // null;
+      [.data[] | select(.id as $id | $ids | index($id)) | {key: .id, value: {
+        latency_ms: reported("latency_ms"),
+        throughput_tps: reported("throughput_tps"),
+        uptime_pct: reported("uptime_pct"),
         endpoint_count: 0,
-        providers_up: null,
-        providers_total: null
-      }}) | from_entries' <<< "$ids_json" > "$output_file"
+        providers_up: reported("providers_up"),
+        providers_total: reported("providers_total")
+      }}] | from_entries' "$CACHE_FILE" > "$output_file"
+  if [[ "$PROVIDER" != kilo || "$CATALOG_URL" == file://* ]]; then
+    return
+  fi
+  catalog_metrics="$(cat "$output_file")"
+  mkdir -p "$CACHE_DIR/endpoints"
+  while IFS= read -r model; do
+    encoded="$(jq -rn --arg model "$model" '$model | split("/") | map(@uri) | join("/")')"
+    cache="$CACHE_DIR/endpoints/$(jq -rn --arg model "$model" '$model | @uri').json"
+    if [[ "$OFFLINE" != 1 ]] && { [[ "$REFRESH" == 1 || ! -s "$cache" || ! -f "$cache.meta" ]] ||
+        (( $(date +%s) - $(cat "$cache.meta") > MAX_AGE_EP )); }; then
+      tmp="$(mktemp "$CACHE_DIR/endpoints/download.XXXXXX")"
+      local -a args=(--disable -fsS --max-time 4)
+      if [[ -n "${!KEY_ENV-}" ]]; then
+        args+=(--variable "%$KEY_ENV" --expand-header "Authorization: Bearer {{$KEY_ENV}}")
+      fi
+      if curl "${args[@]}" "$API_BASE/models/$encoded/endpoints" -o "$tmp" 2>/dev/null &&
+          jq -e '.data.endpoints | type == "array"' "$tmp" >/dev/null 2>&1; then
+        mv "$tmp" "$cache"
+        date +%s > "$cache.meta"
+      fi
+      rm -f "$tmp"
+    fi
+    [[ -s "$cache" ]] || continue
+    jq -c --arg model "$model" '{($model): {provider_endpoints:.data.endpoints, endpoint_count:(.data.endpoints | length)}}' "$cache"
+  done < <(jq -r '.[]' <<< "$ids_json") | jq -s --argjson base "$catalog_metrics" '
+      reduce .[] as $entry ($base; ($entry | keys[0]) as $id | .[$id] += $entry[$id])
+    ' > "$output_file"
 }
 
 # --- Per-user access ---------------------------------------------------------
@@ -634,6 +668,10 @@ fi
 # --- Fetch endpoints if requested --------------------------------------------
 
 endpoints_json='{}'
+if [[ "$WITH_ENDPOINTS" == auto ]]; then
+  WITH_ENDPOINTS=0
+  [[ "$FORMAT" != table && "$FORMAT" != json ]] || WITH_ENDPOINTS=1
+fi
 if [[ $WITH_ENDPOINTS -eq 1 ]]; then
   if [[ $free_count -gt 0 ]]; then
     ep_output=$(mktemp "${TMPDIR:-/tmp}/ep_output.XXXXXX.json")

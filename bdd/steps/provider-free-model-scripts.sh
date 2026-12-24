@@ -214,6 +214,12 @@ case_key_security() {
 
 case_unknown_metrics() {
   local provider cache out err
+  cache="$TMP_ROOT/metrics-openrouter"
+  mkdir -p "$cache/endpoints"
+  printf '%s\n' '{"data":[{"id":"test/chat:free","pricing":{"prompt":"0","completion":"0"}}]}' > "$cache/models.json"
+  printf '%s\n' '{"data":{"endpoints":[{"status":0,"latency_last_30m":{"p50":120},"throughput_last_30m":{"p50":80},"uptime_last_30m":99.5}]}}' > "$cache/endpoints/test_chat_free.api.json"
+  "$ROOT/scripts/get-free-models-openrouter.sh" --cache-dir "$cache" --offline --format json > "$cache/output.json" || return 1
+  jq -e '.[0].endpoints | .latency_ms == 120 and .throughput_tps == 80 and .uptime_pct == 99.5 and (.provider_endpoints | length) == 1' "$cache/output.json" >/dev/null || return 1
   for provider in orcarouter teamorouter kilo; do
     cache="$TMP_ROOT/metrics-$provider"
     out="$TMP_ROOT/metrics-$provider.json"

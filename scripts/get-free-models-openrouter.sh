@@ -59,7 +59,7 @@ REFRESH="${OPENROUTER_REFRESH:-0}"
 FORMAT="table"
 LIMIT=0
 SORT_SPEC="total,active,ctx"
-WITH_ENDPOINTS=0
+WITH_ENDPOINTS=auto
 ENDPOINTS_CONCURRENCY=4
 
 # --- Helpers -----------------------------------------------------------------
@@ -80,7 +80,8 @@ Options:
                                Prefix with + for ascending, - for descending (default).
                                Numeric keys default to descending, id defaults to ascending.
                                Example: --sort +ctx,-total,active
-  --with-endpoints             Fetch per-provider endpoint metrics (latency, throughput, uptime)
+  --with-endpoints             Fetch endpoint metrics (default for table and json)
+  --without-endpoints          Skip endpoint metrics
   --endpoints-concurrency N    Max parallel endpoint requests (default: 4)
   --cache-dir DIR              Cache directory (default: $XDG_CACHE_HOME/openrouter)
   --max-age SECONDS            Catalog cache TTL in seconds (default: 86400)
@@ -139,6 +140,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --with-endpoints)
       WITH_ENDPOINTS=1
+      shift
+      ;;
+    --without-endpoints)
+      WITH_ENDPOINTS=0
       shift
       ;;
     --endpoints-concurrency)
@@ -593,8 +598,19 @@ fetch_endpoint_status() {
     rm -f "$tmp_file"
   fi
 
-  jq -c '{providers_total: (.data.endpoints | length),
-          providers_up: ([.data.endpoints[] | select(.status == 0)] | length)}' \
+  jq -c '
+    def p50: if type == "object" then .p50 else . end;
+    .data.endpoints as $endpoints
+    | {providers_total: ($endpoints | length),
+       endpoint_count: ($endpoints | length),
+       providers_up: ([$endpoints[] | .status | numbers] |
+         if length == 0 and ($endpoints | length) > 0 then null else map(select(. == 0)) | length end),
+       latency_ms: ([$endpoints[] | .latency_last_30m | p50 | numbers] | min),
+       throughput_tps: ([$endpoints[] | .throughput_last_30m | p50 | numbers] | max),
+       uptime_pct: ([$endpoints[] | .uptime_last_30m | numbers] |
+         if length > 0 then add / length else null end),
+       provider_endpoints: $endpoints}
+  ' \
     "$api_file" 2>/dev/null || printf '{"providers_up":null,"providers_total":null}'
 }
 
@@ -602,10 +618,15 @@ fetch_endpoint_status() {
 fetch_metrics_for_model() {
   local model_id="$1"
   local page_file metrics status
-  page_file=$(fetch_model_page "$model_id")
-  metrics=$(parse_page_metrics "$page_file")
   status=$(fetch_endpoint_status "$model_id")
-  jq -c -n --arg mid "$model_id" --argjson m "$metrics" --argjson s "$status" '{($mid): ($m + $s)}'
+  metrics='{}'
+  if jq -e '.latency_ms == null or .throughput_tps == null or .uptime_pct == null' <<< "$status" >/dev/null; then
+    page_file=$(fetch_model_page "$model_id")
+    metrics=$(parse_page_metrics "$page_file")
+  fi
+  jq -c -n --arg mid "$model_id" --argjson m "$metrics" --argjson s "$status" '
+    {($mid): ([$m, $s] | map(with_entries(select(.value != null))) | add)}
+  '
 }
 
 fetch_all_endpoints() {
@@ -793,6 +814,10 @@ fi
 # --- Fetch endpoints if requested --------------------------------------------
 
 endpoints_json='{}'
+if [[ "$WITH_ENDPOINTS" == auto ]]; then
+  WITH_ENDPOINTS=0
+  [[ "$FORMAT" != table && "$FORMAT" != json ]] || WITH_ENDPOINTS=1
+fi
 if [[ $WITH_ENDPOINTS -eq 1 ]]; then
   if [[ $free_count -gt 0 ]]; then
     ep_output=$(mktemp "${TMPDIR:-/tmp}/ep_output.XXXXXX.json")
@@ -846,7 +871,7 @@ case "$FORMAT" in
          | .data[] | select(.id == $id)
          | catalog_with_units
          | . + {size: ($s[$id] | with_units(size_units))}
-         | if $we == 1 then . + {endpoints: (($e[$id] // null_metrics) | with_units(endpoint_units))} else . end
+         | if $we == 1 then . + {endpoints: ((null_metrics + ($e[$id] // {})) | with_units(endpoint_units))} else . end
          | . + {access: ($a[$id] | access_with_units | .account = account_obj($u))}
         ]
     ' "$CACHE_FILE"

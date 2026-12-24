@@ -129,6 +129,24 @@ done
 for cmd in jq curl; do
   command -v "$cmd" >/dev/null 2>&1 || die "не найдена команда: $cmd"
 done
+ACTIVE_CONTAINER=""
+if [[ -z "$LOCAL_CONFIG_INPUT" ]] && command -v docker >/dev/null 2>&1; then
+  rollout_state="$(git -C "$PROJECT_DIR" rev-parse --path-format=absolute --git-path ccr-blue-green/current.json 2>/dev/null || true)"
+  if [[ -f "$rollout_state" && "${CCR_URL%/}" == http://127.0.0.1:* ]]; then
+    active_record="$(jq -er --arg url "${CCR_URL%/}" '
+      select(.phase == "green-live" and .public_url == $url)
+      | [.green, .green_id] | select(all(.[]; type == "string" and length > 0)) | @tsv
+    ' "$rollout_state" 2>/dev/null || true)"
+    if [[ -n "$active_record" ]]; then
+      IFS=$'\t' read -r active_name active_id <<< "$active_record"
+      if [[ "$(docker inspect --type container --format '{{.Id}} {{.State.Running}}' "$active_name" 2>/dev/null || true)" == "$active_id true" ]]; then
+        ACTIVE_CONTAINER="$active_name"
+        [[ -n "${CCR_RESTART_MODE:-}" ]] || RESTART_MODE=gateway
+      fi
+    fi
+  fi
+fi
+
 if [[ -z "$LOCAL_CONFIG_INPUT" && "$RESTART_MODE" == compose ]]; then
   command -v docker >/dev/null 2>&1 || die "не найдена команда: docker"
   [[ -f "$PROJECT_DIR/docker-compose.yml" ]] || die "нет docker-compose.yml в $PROJECT_DIR"
@@ -169,6 +187,11 @@ else
     fi
   fi
   wait_for_ccr || die "$CCR_URL не отвечает"
+  if [[ -z "$TOKEN" && -n "$ACTIVE_CONTAINER" ]]; then
+    TOKEN="$(docker inspect --type container "$ACTIVE_CONTAINER" | jq -r '
+      [.[0].Config.Env[] | select(startswith("CCR_WEB_AUTH_TOKEN=")) | sub("^CCR_WEB_AUTH_TOKEN="; "")][0] // ""
+    ')"
+  fi
   if [[ -z "$TOKEN" ]]; then
     location="$(curl -fsS -i --max-time 5 "$CCR_URL/" 2>/dev/null | tr -d '\r' | awk 'tolower($1)=="location:" {print $2}')"
     TOKEN="$(printf '%s' "$location" | sed -n 's/.*ccr_web_token=\([^&]*\).*/\1/p')"
