@@ -1,0 +1,24 @@
+docker/RELEASE.md
+  h_e36c3d654edcfe 3-6,9-10,56,70,80-85,95-115,142-143,145-175
+scripts/deploy-release.mjs
+  h_e36c3d654edcfe 1,7-8,84,143,145-146,164-166,178,237,272-359
+scripts/migrate-legacy-release.mjs
+  h_e36c3d654edcfe 1-221
+scripts/repair-release-network.mjs
+  h_e36c3d654edcfe 1-90
+tests/system/migrate-legacy-release.test.mjs
+  h_e36c3d654edcfe 1-108
+tests/system/repair-release-network.test.mjs
+  h_e36c3d654edcfe 1-47
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5316c793be4f1de83402d417311e20e8953dbac0",
+  "prompts": {},
+  "humans": {
+    "h_e36c3d654edcfe": {
+      "author": "nnnet <21066097+nnnet@users.noreply.github.com>"
+    }
+  }
+}
