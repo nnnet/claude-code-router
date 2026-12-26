@@ -64,7 +64,7 @@ test("default retains today's records and positive retention days keep prior day
   const dir = mkdtempSync(path.join(scratch, "ccr-retention-window-test-"));
   let store;
   try {
-    process.env.CCR_REQUEST_LOG_RETENTION_DAYS = "2";
+    process.env.CCR_REQUEST_LOG_RETENTION_DAYS = "3";
     t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-01-11T12:00:00Z") });
     store = new RequestLogStore(path.join(dir, "request-logs.sqlite"));
     await record(store, "first-day");
@@ -72,7 +72,10 @@ test("default retains today's records and positive retention days keep prior day
     await record(store, "second-day");
     assert.equal((await store.list()).items.length, 2);
     t.mock.timers.setTime(Date.parse("2026-01-13T12:00:00Z"));
-    assert.equal((await store.list()).items.length, 1);
+    await record(store, "third-day");
+    assert.equal((await store.list()).items.length, 3);
+    t.mock.timers.setTime(Date.parse("2026-01-14T12:00:00Z"));
+    assert.equal((await store.list()).items.length, 2);
     await store.close(); store = undefined;
     delete process.env.CCR_REQUEST_LOG_RETENTION_DAYS;
     store = new RequestLogStore(path.join(dir, "request-logs.sqlite"));
