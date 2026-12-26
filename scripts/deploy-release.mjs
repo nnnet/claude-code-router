@@ -1,0 +1,292 @@
+/** Owner-host, one-copy CCR release control. Never migrates legacy ingress. */
+import { execFileSync } from "node:child_process";
+import { createHash, timingSafeEqual } from "node:crypto";
+import { existsSync, readFileSync, statSync, openSync, closeSync, unlinkSync, writeFileSync, renameSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
+const PREFIX = "claude-code-router";
+const CCR_NAME = /^claude-code-router(?:$|-)/;
+const CANONICAL = /^claude-code-router-(blue|green)$/;
+const STATES = path.join(ROOT, ".tmp", "ccr-release-state.json");
+const LOCK = path.join(ROOT, ".tmp", "ccr-release.lock");
+const HASH = /^[a-f0-9]{40}$/;
+const IMAGE = /^sha256:[a-f0-9]{64}$/;
+const EXPECTED_OVERRIDES = [
+  "CCR_DOCKER_SYNC_PUBLIC_ENDPOINT","CCR_GATEWAY_CORE_PORT","CCR_NO_GATEWAY","CCR_PUBLIC_BASE_URL",
+  "CCR_WEB_ALLOWED_ORIGINS","CCR_WEB_AUTH_TOKEN","CCR_WEB_AUTH_TOKEN_QUERY"
+].sort();
+const ENV_PATH = path.join(ROOT,".env");
+const fail = msg => { throw new Error(msg); };
+const need = (condition, msg) => { if (!condition) fail(msg); };
+const json = text => JSON.parse(text);
+const sha = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const same = (a,b) => typeof a === "string" && typeof b === "string" &&
+  Buffer.byteLength(a) === Buffer.byteLength(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
+const envRecord = values => Object.fromEntries((values ?? []).map(x => { const i=x.indexOf("="); return [x.slice(0,i),x.slice(i+1)]; }));
+const nameOf = c => c.Name.replace(/^\//, "");
+const slotOf = c => CANONICAL.exec(nameOf(c))?.[1];
+const volumeOf = c => c.Mounts?.length === 1 && c.Mounts[0].Type === "volume" && c.Mounts[0].Destination === "/data" && c.Mounts[0].RW ? c.Mounts[0].Name : null;
+const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,ms);
+
+export function command(binary, args, extraEnv={}) {
+  try {
+    return execFileSync(binary,args,{encoding:"utf8",stdio:["ignore","pipe","pipe"],timeout:120_000,maxBuffer:32*1024*1024,env:{...process.env,...extraEnv}});
+  } catch (error) {
+    // Never print stderr, inspect data, command arguments or environment.
+    fail(binary+" "+(args[0]??"")+" failed (exit "+(error.status??"unknown")+")");
+  }
+}
+
+export function readPrivateEnv(file) {
+  if (!file || !existsSync(file)) return {};
+  const st=statSync(file);
+  need(st.isFile() && (st.mode&0o077)===0,"Existing ENV_FILE must be a private regular file (0600)");
+  const out={};
+  for (const raw of readFileSync(file,"utf8").split(/\r?\n/)) {
+    if (!raw.trim() || raw.trimStart().startsWith("#")) continue;
+    const match=/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(raw);
+    need(match,"ENV_FILE must contain literal KEY=value entries, not shell code");
+    const [,key,rawValue]=match;
+    need(!Object.hasOwn(out,key),"Duplicate ENV_FILE variable: "+key);
+    // Exact literal env source only: no interpolation, expansion, newlines.
+    const quoted=/^(['"])(.*)\1$/.exec(rawValue);
+    out[key]=quoted?quoted[2]:rawValue;
+  }
+  return out;
+}
+
+export function requiredOverrides(container, image) {
+  const active=envRecord(container.Config?.Env), defaults=envRecord(image.Config?.Env);
+  return Object.fromEntries(Object.entries(active).filter(([k,v])=>defaults[k]!==v));
+}
+
+export function topology(rows) {
+  const active=rows.filter(c=>c.State?.Running);
+  const legacy=active.filter(c=>!CANONICAL.test(nameOf(c))).map(nameOf);
+  const blockers=[];
+  if (legacy.length) blockers.push("Legacy active CCR containers: "+legacy.join(", "));
+  if (active.length!==1) blockers.push("Expected exactly one active CCR application, found "+active.length);
+  const current=active.length===1 && CANONICAL.test(nameOf(active[0]))?active[0]:null;
+  if (current && !volumeOf(current)) blockers.push("Current CCR must mount exactly one writable named /data volume");
+  if (current && current.State.Health?.Status!=="healthy") blockers.push("Current CCR is not healthy");
+  return {active,legacy,current,blockers};
+}
+
+/** Rollout may only restart a known canonical slot, never the old ingress.
+ * Current legacy topology is deliberately rejected until separately migrated. */
+export function releasePlan({rows,images,receipt,slot,centralEnv={},envSource="live",connections,verifyKeyAvailable,rollbackState=null,action="apply"}) {
+  const t=topology(rows), blockers=[...t.blockers];
+  const current=t.current;
+  const source=current??t.active.find(c=>images[c.Image]?.Config?.Labels?.["org.opencontainers.image.revision"]===receipt?.base);
+  const image=source?images[source.Image]:null;
+  const overrides=image?requiredOverrides(source,image):{};
+  const actualNames=Object.keys(overrides).sort();
+  const unexpected=actualNames.filter(k=>!EXPECTED_OVERRIDES.includes(k));
+  const absent=EXPECTED_OVERRIDES.filter(k=>!actualNames.includes(k));
+  if(unexpected.length||absent.length)blockers.push("Live override composition differs; unexpected: "+unexpected.join(", ")+"; missing: "+absent.join(", "));
+  if(!["live","file"].includes(envSource))blockers.push("ENV_SOURCE must be live or file");
+  const missing=envSource==="file"?Object.entries(overrides).filter(([k,v])=>!same(centralEnv[k],v)).map(([k])=>k).sort():[];
+  if (missing.length) blockers.push("Missing or unequal existing ENV_FILE variables: "+missing.join(", "));
+  if (!verifyKeyAvailable) blockers.push("VERIFY_KEY_FILE missing or not private; existing CCR API key required for GET /v1/models");
+  if (connections===null) blockers.push("Cannot establish connection drain");
+  else if (connections>0) blockers.push("Established CCR connections: "+connections);
+  if (!["blue","green"].includes(slot)) blockers.push("SLOT must be blue or green");
+  if (current && slot===slotOf(current)) blockers.push("Target SLOT must differ from active slot");
+  const targetName=PREFIX+"-"+slot;
+  const existing=rows.find(c=>nameOf(c)===targetName);
+  const candidate=receipt?.image?images[receipt.image]:null;
+  const labels=candidate?.Config?.Labels??{};
+  if (action==="apply") {
+    if (!receipt || !HASH.test(receipt.candidate??"") || !HASH.test(receipt.base??"") || !HASH.test(receipt.patch??"") ||
+      !IMAGE.test(receipt.image??"") || !receipt.verification?.source_exact_diff || !receipt.verification?.built_bundle_contains_fix || receipt.verification?.artifact_wire_regression!=="10/10") blockers.push("Prepared source/image verification receipt missing");
+    if (!candidate || candidate.Id!==receipt?.image || labels["org.opencontainers.image.revision"]!==receipt?.candidate ||
+      labels["ccr.release.base"]!==receipt?.base || labels["ccr.release.patch"]!==receipt?.patch || labels["ccr.gateway.revision"]!==receipt?.gateway) blockers.push("Immutable candidate image/labels do not match prepared receipt");
+    if (current && image?.Config?.Labels?.["org.opencontainers.image.revision"]!==receipt?.base) blockers.push("Candidate must be based on exact active source revision");
+    if (existing) blockers.push("Target slot already exists; preserve/reconcile its rollback state before reuse");
+  } else {
+    if (!rollbackState || rollbackState.phase!=="live" || rollbackState.new_id!==current?.Id ||
+      rollbackState.old_id!==existing?.Id || existing?.State?.Running || volumeOf(existing??{})!==volumeOf(current??{})) blockers.push("Rollback receipt does not identify this exact stopped slot and shared volume");
+  }
+  let bindings=[];
+  if (current) {
+    const host=current.HostConfig??{};
+    bindings=host.PortBindings?.["8080/tcp"]??[];
+    if (Object.keys(host.PortBindings??{}).length!==1 || !bindings.length || bindings.some(b=>b.HostPort!=="3458")) blockers.push("Active slot must publish stable 3458 -> 8080 only");
+    if (host.Privileged || host.ReadonlyRootfs || !host.NetworkMode || !["unless-stopped","always","no"].includes(host.RestartPolicy?.Name)) blockers.push("Unsupported active container runtime policy");
+    if (host.Binds?.length && host.Binds.some(b=>!b.includes(":/data"))) blockers.push("Unexpected bind mount");
+  }
+  const plan={action,slot,active:t.active.map(c=>({name:nameOf(c),id:c.Id,image:c.Image})),
+    source:source?{name:nameOf(source),id:source.Id,image:source.Image,volume:volumeOf(source)}:null,
+    target:targetName,candidate:receipt?.image??null, bindings, connections, env_source:envSource, override_names:actualNames, missing_env:missing,
+    blockers,ready:blockers.length===0};
+  return {...plan,confirm:sha(plan)};
+}
+
+export function runner(run=command) {
+  const docker=(...args)=>run("docker",args);
+  const all=()=> {
+    const names=docker("ps","-a","--format","{{.Names}}").trim().split(/\r?\n/).filter(n=>CCR_NAME.test(n));
+    return names.length?json(docker("inspect",...names)):[];
+  };
+  const lookupImage=id=>{try { return json(docker("image","inspect",id))[0]; } catch { return null; }};
+  const active=()=>all().filter(c=>c.State?.Running);
+  const ensureNone=()=>need(active().length===0,"Refusing to start a second CCR");
+  const ensureVolumeIdle=volume=>need(!docker("ps","--filter","volume="+volume,"--format","{{.Names}}").trim(),"Another running container mounts CCR data");
+  const stop=id=>docker("stop","--time","30",id);
+  const remove=id=>docker("rm",id);
+  const start=id=>{ensureNone();docker("start",id);};
+  const get=id=>json(docker("inspect",id))[0];
+  const verify=(id,key,publicPort=false)=> {
+    const code='const u=process.env.CCR_VERIFY_ORIGIN; (async()=>{const h=await fetch(u+"/health",{signal:AbortSignal.timeout(3000)}); if(!h.ok) process.exit(2); const r=await fetch(u+"/v1/models",{headers:{Authorization:"Bearer "+process.env.CCR_VERIFY_KEY},signal:AbortSignal.timeout(5000)}); if(!r.ok) process.exit(3); const j=await r.json(); if(!Array.isArray(j.data)||!j.data.length)process.exit(4); console.log("health and catalog ok ("+j.data.length+")")})().catch(()=>process.exit(5))';
+    for(let i=0;i<30;i++) {
+      try {
+        const output=publicPort?run(process.execPath,["-e",code],{CCR_VERIFY_ORIGIN:"http://127.0.0.1:3458",CCR_VERIFY_KEY:key}):
+          run("docker",["exec","--env","CCR_VERIFY_ORIGIN","--env","CCR_VERIFY_KEY",id,"node","-e",code],
+            {CCR_VERIFY_ORIGIN:"http://127.0.0.1:8080",CCR_VERIFY_KEY:key});
+        return output.trim();
+      } catch { if(i<29)sleep(1000); }
+    }
+    fail("Health/catalog verification failed (no model generation called)");
+  };
+  const launch=({source,slot,image,overrides,publicPort,operationId})=>{
+    ensureNone();ensureVolumeIdle(volumeOf(source));
+    const args=["run","-d","--name",PREFIX+"-"+slot,"--network",source.HostConfig.NetworkMode,
+      "--restart",publicPort?source.HostConfig.RestartPolicy.Name:"no",
+      "--mount","type=volume,source="+volumeOf(source)+",target=/data"];
+    if(operationId)args.push("--label","ccr.release.operation="+operationId);
+    for(const k of Object.keys(overrides))args.push("--env",k);
+    if(publicPort)for(const b of source.HostConfig.PortBindings["8080/tcp"]) {
+      const host=b.HostIp? (b.HostIp.includes(":")?"["+b.HostIp+"]":b.HostIp)+":":"";
+      args.push("--publish",host+b.HostPort+":8080");
+    }
+    args.push(image);
+    // Pass only names on command line. Existing values remain in memory; no files or keys copied.
+    return run("docker",args,overrides).trim();
+  };
+  const connections=()=>{try{return run("ss",["-Htn","state","established"]).split(/\n/).filter(line=>/:(?:3458|32768|32769|32770)(?:\s|$)/.test(line)).length;}catch{return null;}};
+  return {all,lookupImage,active,ensureNone,ensureVolumeIdle,stop,remove,start,get,verify,launch,connections};
+}
+
+export function executeApply(r,{plan,source,slot,image,overrides,key,writeState}) {
+  need(plan.ready,"Release plan blocked");
+  let nextId=null,oldStopped=false;
+  need(r.connections()===0,"New active connections appeared; maintenance/drain required");
+  try {
+    r.stop(source.Id);oldStopped=true;r.ensureNone();
+    nextId=r.launch({source,slot,image,overrides,publicPort:false,operationId:plan.confirm});
+    r.verify(nextId,key,false);
+    r.stop(nextId);r.remove(nextId);nextId=null;r.ensureNone();
+    nextId=r.launch({source,slot,image,overrides,publicPort:true,operationId:plan.confirm});
+    r.verify(nextId,key,true);
+    need(r.active().length===1 && r.active()[0].Id===nextId,"Exactly one new CCR must serve");
+    const state={phase:"live",old_id:source.Id,new_id:nextId,old_image:source.Image,new_image:image,volume:volumeOf(source),slot};
+    writeState(state);return state;
+  } catch(error) {
+    // Never remove an unknown container. If docker run failed after creation,
+    // a known slot/image can be reconciled, otherwise leave it blocked.
+    const candidate=r.all().find(c=>(nextId?c.Id===nextId:
+      Boolean(plan.confirm)&&nameOf(c)===PREFIX+"-"+slot&&c.Config?.Labels?.["ccr.release.operation"]===plan.confirm) && c.Image===image);
+    if (candidate) {if(candidate.State.Running)r.stop(candidate.Id);r.remove(candidate.Id);}
+    if(oldStopped||!r.get(source.Id).State.Running){r.ensureNone();r.start(source.Id);r.verify(source.Id,key,true);}
+    throw error;
+  }
+}
+
+export function executeRollback(r,{plan,current,old,key,writeState,state}) {
+  need(plan.ready,"Rollback plan blocked");
+  need(r.connections()===0,"New active connections appeared; maintenance/drain required");
+  r.stop(current.Id);
+  try {
+    r.ensureNone();r.start(old.Id);r.verify(old.Id,key,true);
+    need(r.active().length===1 && r.active()[0].Id===old.Id,"Exactly one old CCR must serve");
+    const result={...state,phase:"rolled-back"};writeState(result);return result;
+  } catch(error) {
+    if(r.get(old.Id).State.Running)r.stop(old.Id);
+    r.ensureNone();r.start(current.Id);r.verify(current.Id,key,true);throw error;
+  }
+}
+
+function privateKey(file) {
+  if(!file)return null;
+  try {const st=statSync(file);if(!st.isFile()||(st.mode&0o077)!==0)return null;return readFileSync(file,"utf8").trim()||null;}catch{return null;}
+}
+
+function args(argv) {
+  const out={mode:"plan",slot:"blue","env-source":"live",receipt:path.join(ROOT,".tmp","release-ccr","ccr-release-source.json")};
+  for(let i=0;i<argv.length;i+=2){need(argv[i]?.startsWith("--")&&argv[i+1]!==undefined,"Invalid named argument");out[argv[i].slice(2)]=argv[i+1];}
+  return out;
+}
+function writeState(value) {
+  const pending=STATES+".new";
+  writeFileSync(pending,JSON.stringify(value,null,2)+"\n",{mode:0o600,flag:"wx"});
+  renameSync(pending,STATES);
+}
+function main() {
+  const a=args(process.argv.slice(2)), r=runner();
+  need(["plan","apply","rollback-plan","rollback","plan-env","prepare-env"].includes(a.mode),"MODE must be plan, apply, rollback-plan, rollback, plan-env or prepare-env");
+  const action=a.mode.startsWith("rollback")?"rollback":"apply";
+  const receiptPath=path.resolve(a.receipt);
+  need(receiptPath.startsWith(ROOT+path.sep),"Prepared receipt must be inside CCR project");
+  const receipt=existsSync(receiptPath)?json(readFileSync(receiptPath,"utf8")):null;
+  const rows=r.all(), images={};
+  for(const id of new Set([...rows.map(c=>c.Image),receipt?.image].filter(Boolean)))images[id]=r.lookupImage(id);
+  const state=existsSync(STATES)?json(readFileSync(STATES,"utf8")):null;
+  // Choose only an exact, pinned serving source for optional single-file initialization.
+  if(["plan-env","prepare-env"].includes(a.mode)){
+    const active=rows.filter(c=>c.State?.Running&&images[c.Image]?.Config?.Labels?.["org.opencontainers.image.revision"]===receipt?.base);
+    need(active.length===1,"Expected exactly one pinned serving source for ENV initialization");
+    const source=active[0], overrides=requiredOverrides(source,images[source.Image]);
+    need(JSON.stringify(Object.keys(overrides).sort())===JSON.stringify(EXPECTED_OVERRIDES),"Live environment composition differs");
+    need(Object.values(overrides).every(v=>typeof v==="string"&&!/[\r\n\0]/.test(v)&&!/^(['"]).*\1$/.test(v)),"Live values cannot be serialized as exact literal env entries");
+    need(!existsSync(ENV_PATH),"Root CCR .env already exists; never overwrite it");
+    command("git",["-C",ROOT,"check-ignore","--quiet",".env"]);
+    const plan={action:"prepare-env",source_id:source.Id,source_image:source.Image,keys:EXPECTED_OVERRIDES,file:".env",mode:"0600"};
+    const confirm=sha(plan);
+    console.log(JSON.stringify({...plan,confirm},null,2));
+    if(a.mode==="plan-env")return;
+    need(a.confirm===confirm&&a.maintenance==="confirmed","Exact plan-env CONFIRM and owner-approved MAINTENANCE=confirmed required");
+    const latest=r.get(source.Id);
+    const fresh=requiredOverrides(latest,images[source.Image]);
+    need(latest.State.Running&&EXPECTED_OVERRIDES.every(k=>same(fresh[k],overrides[k])),"Serving environment drifted; refusing initialization");
+    // O_EXCL; the only canonical dotenv file, ignored by Git, no copies/values logged.
+    const fp=openSync(ENV_PATH,"wx",0o600);
+    try {writeFileSync(fp,EXPECTED_OVERRIDES.map(k=>k+"="+overrides[k]).join("\n")+"\n");}
+    finally {closeSync(fp);}
+    const stored=readPrivateEnv(ENV_PATH);
+    need(EXPECTED_OVERRIDES.every(k=>same(stored[k],overrides[k])),"Canonical file readback mismatch");
+    console.log("Canonical .env initialized and verified (values not printed)");
+    return;
+  }
+  const centralEnv=a["env-source"]==="file"?readPrivateEnv(a["release-env"]||ENV_PATH):{}, key=privateKey(a["verify-key-file"]||null);
+  const plan=releasePlan({rows,images,receipt,slot:a.slot,centralEnv,envSource:a["env-source"],connections:r.connections(),verifyKeyAvailable:Boolean(key),rollbackState:state,action});
+  console.log(JSON.stringify(plan,null,2));
+  if(a.mode.endsWith("plan")||a.mode==="plan")return;
+  need(plan.ready,"Release blocked; resolve listed blockers before owner-approved cutover");
+  need(a.confirm===plan.confirm && a.maintenance==="confirmed","Exact dry-run CONFIRM and separately approved MAINTENANCE=confirmed required");
+  const lock=openSync(LOCK,"wx",0o600);
+  try {
+    // Recheck identity/topology and all blockers immediately after acquiring lock.
+    const checkRows=r.all(), checkImages={};
+    for(const id of new Set([...checkRows.map(c=>c.Image),receipt?.image].filter(Boolean)))checkImages[id]=r.lookupImage(id);
+    const fresh=releasePlan({rows:checkRows,images:checkImages,receipt,slot:a.slot,centralEnv,envSource:a["env-source"],connections:r.connections(),verifyKeyAvailable:Boolean(key),rollbackState:state,action});
+    need(fresh.ready&&fresh.confirm===plan.confirm,"Live topology changed; rerun dry-run");
+    const current=topology(checkRows).current;
+    const before=requiredOverrides(topology(rows).current,images[topology(rows).current.Image]);
+    const now=requiredOverrides(current,checkImages[current.Image]);
+    need(JSON.stringify(Object.keys(now).sort())===JSON.stringify(Object.keys(before).sort())&&Object.keys(now).every(k=>same(now[k],before[k])),"Live environment drifted after confirmation");
+    if(a["env-source"]==="file"){
+      const reread=readPrivateEnv(a["release-env"]||ENV_PATH);
+      need(Object.keys(now).every(k=>same(reread[k],centralEnv[k])),"Canonical env file drifted after confirmation");
+    }
+    const result=action==="apply"?executeApply(r,{plan:fresh,source:current,slot:a.slot,image:receipt.image,
+      overrides:requiredOverrides(current,checkImages[current.Image]),key,writeState}):
+      executeRollback(r,{plan:fresh,current,old:checkRows.find(c=>c.Id===state.old_id),key,writeState,state});
+    console.log(JSON.stringify(result,null,2));
+  } finally {closeSync(lock);unlinkSync(LOCK);}
+}
+
+if(process.argv[1] && path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
+  try{main();}catch(e){console.error("CCR release blocked: "+e.message);process.exitCode=2;}
+}
