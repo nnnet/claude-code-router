@@ -1,0 +1,38 @@
+docker/RELEASE.md
+  h_e36c3d654edcfe 176-253
+docker/persistent-logs.Dockerfile
+  h_e36c3d654edcfe 1-14
+docker/persistent-logs.mjs
+  h_e36c3d654edcfe 1-88
+packages/core/src/observability/request-log-store.ts
+  h_e36c3d654edcfe 1551-1566
+packages/core/test/integration/observability/request-log-retention.test.mjs
+  h_e36c3d654edcfe 1-85
+scripts/archive-service-history.py
+  h_e36c3d654edcfe 1-97
+scripts/deploy-release.mjs
+  h_e36c3d654edcfe 9,160,168,239,274-318
+scripts/merge-request-history.py
+  h_e36c3d654edcfe 1-541
+scripts/release-persistent-logs.mjs
+  h_e36c3d654edcfe 1-83
+tests/system/archive-service-history.test.py
+  h_e36c3d654edcfe 1-22
+tests/system/history-release.test.mjs
+  h_e36c3d654edcfe 1-54
+tests/system/persistent-logs.test.mjs
+  h_e36c3d654edcfe 1-26
+tests/system/test_merge_request_history.py
+  h_e36c3d654edcfe 1-109
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2569cbdd94f3abc25c612c985bb1a60d6ed922ab",
+  "prompts": {},
+  "humans": {
+    "h_e36c3d654edcfe": {
+      "author": "nnnet <21066097+nnnet@users.noreply.github.com>"
+    }
+  }
+}
