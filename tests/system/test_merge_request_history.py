@@ -18,8 +18,8 @@ def fixture(base, records, usage, *, legacy=False):
         db.executescript("""
         CREATE TABLE request_logs(id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL, event_id TEXT NOT NULL UNIQUE,
           completed_at TEXT, source_usage_id INTEGER, request_body_ref TEXT, response_body_ref TEXT, value TEXT);
-        CREATE TABLE request_route_traces(request_log_id INTEGER PRIMARY KEY REFERENCES request_logs(id), request_id TEXT, trace_json TEXT);
-        CREATE TABLE request_route_hops(id INTEGER PRIMARY KEY, request_log_id INTEGER REFERENCES request_logs(id), request_id TEXT, seq INTEGER, value TEXT, UNIQUE(request_log_id,seq));
+        CREATE TABLE request_route_traces(request_log_id INTEGER PRIMARY KEY REFERENCES request_logs(id) ON DELETE CASCADE, request_id TEXT, trace_json TEXT);
+        CREATE TABLE request_route_hops(id INTEGER PRIMARY KEY, request_log_id INTEGER REFERENCES request_logs(id) ON DELETE CASCADE, request_id TEXT, seq INTEGER, value TEXT, UNIQUE(request_log_id,seq));
         CREATE TABLE request_log_pending_updates(request_id TEXT);
         CREATE TABLE request_log_schema_migrations(migration TEXT);
         CREATE TABLE request_log_raw_trace_events(bundle_id TEXT);

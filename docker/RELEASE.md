@@ -251,3 +251,76 @@ node --test tests/system/{deploy-release,migrate-legacy-release,repair-release-n
 PYTHONDONTWRITEBYTECODE=1 python3 tests/system/archive-service-history.test.py
 PYTHONDONTWRITEBYTECODE=1 python3 tests/system/test_merge_request_history.py
 ```
+
+## Three-day request retention and offline compaction
+
+Owner-approved follow-up to the history release. The candidate is a metadata-
+only image over the exact active history image `sha256:97007eb7…`; the
+runtime filesystem layers and entrypoint are byte-identical. Its only
+configuration change is `CCR_REQUEST_LOG_RETENTION_DAYS=3`. Native UTC
+calendar retention keeps today plus the two preceding days. Cleanup runs on
+initialization and the first request/log access of a new day; no LLM, extra
+daemon, or periodic expensive inference is used. Normal SQLite freed-page
+reuse avoids routine online VACUUM; existing Btrfs transparent `zstd:3`
+compression remains active and preserves the native direct body range reads.
+
+```bash
+make deploy-release MODE=plan-retention SLOT=blue RECEIPT=.tmp/release-ccr/ccr-retention-release.json
+make deploy-release MODE=retention SLOT=blue RECEIPT=.tmp/release-ccr/ccr-retention-release.json CONFIRM=<exact-dry-run-hash> MAINTENANCE=confirmed
+```
+
+The same guarded one-copy operation checks exact logical rows, references,
+retained request rowids, accounting multiplicity, UTC cutoff, data volume,
+three relay paths and all activity counters. Before starting the candidate it
+creates a verified private backup of the complete current history, deletes
+only native eligible requests older than the cutoff, removes only body refs
+no longer referenced, checks FK integrity, checkpoints and runs **offline**
+SQLite VACUUM of the request journal only. Usage/accounting is neither
+compacted nor pruned. Original history archives, previous backups and all
+historic source volumes remain untouched. Candidate verification checks
+actual retained records, body hashes, accounting and native configuration
+both privately and publicly before completion. Failure quarantines any
+candidate-created data and restores the verified pre-compaction backup before
+restarting the original slot. The former historical stopped Blue was renamed
+`claude-code-router-history-blue` without deleting it; Green is the
+immediate compatible rollback. Future canonical recycling preserves the
+historic source and keeps the current predecessor as immediate rollback;
+only an exact obsolete stopped container with verified persistent journals
+and the same retained named volume can be recycled, never its volume/image.
+
+Actual release results (UTC cutoff 2026-12-24T00:00:00Z):
+- 957 → 744 requests, 744 route traces, 1,064 → 828 body refs; 213 eligible
+  expired requests and 236 unreferenced bodies archived in the full private
+  pre-compaction backup. **15,246 accounting events unchanged**, verified
+  exactly by native database contents and integrity checks.
+- Request SQLite 475,234,304 → 78,315,520 bytes (−83.5%), body files
+  119,006,096 → 57,405,019 bytes; together 594,240,400 → 135,720,539
+  bytes (−77.2% logical). WAL zero after offline checkpoint/VACUUM.
+  Existing Btrfs compressed extent evidence is separate from logical file
+  sizes; no ad-hoc body gzip would break native range reads.
+- The authenticated native frontend RPC `/api/ccr/rpc` (`getRequestLogs`)
+  returned HTTP 200, total 744, eight pages, oldest
+  2026-12-26T00:03:12.626Z. This proves actual frontend uses the retained
+  data, not an isolated fixture.
+- One active Blue, metadata-only candidate `sha256:28f174d8…`, same
+  named data volume and 10.100.2.3/aliases; external 74/74/74 and all
+  internal relay baseline counts unchanged. Existing technical archive
+  count remains 18 and all technical rotation limits unchanged.
+
+After success, code rollback to the compatible former Green retaining
+`CCR_REQUEST_LOG_RETENTION_DAYS=0` is possible without restoring a stale DB
+over post-release data (temporarily suspends the three-day policy). The
+following command is a separate approved maintenance operation; only the
+read-only plan has actually been checked after release:
+
+```bash
+make deploy-release MODE=plan-retention-rollback SLOT=green RECEIPT=.tmp/release-ccr/ccr-retention-release.json
+make deploy-release MODE=retention-rollback SLOT=green RECEIPT=.tmp/release-ccr/ccr-retention-release.json CONFIRM=<exact-dry-run-hash> MAINTENANCE=confirmed
+```
+
+Verification without model generation:
+```bash
+node --test tests/system/{deploy-release,migrate-legacy-release,repair-release-network,persistent-logs,history-release,retention-release}.test.mjs
+PYTHONDONTWRITEBYTECODE=1 python3 tests/system/test_compact_request_history.py
+PYTHONDONTWRITEBYTECODE=1 python3 tests/system/test_merge_request_history.py
+```

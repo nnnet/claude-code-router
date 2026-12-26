@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {migrationPlan,executeMigration,migrationChecks,legacyRollbackPlan,executeLegacyRollback} from "./migrate-legacy-release.mjs";
 import {networkRepairPlan,executeNetworkRepair,repairChecks} from "./repair-release-network.mjs";
-import {historyReleasePlan,executeHistoryRelease} from "./release-persistent-logs.mjs";
+import {historyReleasePlan,executeHistoryRelease,retentionReleasePlan,executeRetentionRelease,retentionRollbackPlan,executeRetentionRollback} from "./release-persistent-logs.mjs";
 
 const ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const PREFIX = "claude-code-router";
@@ -140,6 +140,7 @@ export function runner(run=command) {
   const ensureVolumeIdle=volume=>need(!docker("ps","--filter","volume="+volume,"--format","{{.Names}}").trim(),"Another running container mounts CCR data");
   const stop=id=>docker("stop","--time","30",id);
   const remove=id=>docker("rm",id);
+  const rename=(id,name)=>docker("rename",id,name);
   const start=id=>{ensureNone();docker("start",id);};
   const startLegacy=(id,allowed)=>{need(allowed.includes(id)&&active().every(c=>allowed.includes(c.Id)),"Unexpected application active during exact legacy restoration");docker("start",id);};
   const get=id=>json(docker("inspect",id))[0];
@@ -177,7 +178,7 @@ export function runner(run=command) {
     return run("docker",args,overrides).trim();
   };
   const connections=()=>{try{return run("ss",["-Htn","state","established"]).split(/\n/).filter(line=>/:(?:3458|32768|32769|32770)(?:\s|$)/.test(line)).length;}catch{return null;}};
-  return {all,lookupImage,active,ensureNone,ensureVolumeIdle,stop,remove,start,startLegacy,get,disconnectNetwork,connectNetwork,verify,launch,connections};
+  return {all,lookupImage,active,ensureNone,ensureVolumeIdle,stop,remove,rename,start,startLegacy,get,disconnectNetwork,connectNetwork,verify,launch,connections};
 }
 
 export function executeApply(r,{plan,source,slot,image,overrides,key,writeState}) {
@@ -236,7 +237,7 @@ function writeState(value) {
 }
 function main() {
   const a=args(process.argv.slice(2)), r=runner();
-  need(["plan","apply","rollback-plan","rollback","plan-env","prepare-env","plan-migrate","migrate","plan-legacy-rollback","legacy-rollback","plan-network-repair","repair-network","plan-history","history"].includes(a.mode),"Unknown MODE");
+  need(["plan","apply","rollback-plan","rollback","plan-env","prepare-env","plan-migrate","migrate","plan-legacy-rollback","legacy-rollback","plan-network-repair","repair-network","plan-history","history","plan-retention","retention","plan-retention-rollback","retention-rollback"].includes(a.mode),"Unknown MODE");
   const action=a.mode.startsWith("rollback")?"rollback":"apply";
   const receiptPath=path.resolve(a.receipt);
   need(receiptPath.startsWith(ROOT+path.sep),"Prepared receipt must be inside CCR project");
@@ -271,6 +272,56 @@ function main() {
     return;
   }
   const centralEnv=a["env-source"]==="file"?readPrivateEnv(a["release-env"]||ENV_PATH):{}, key=privateKey(a["verify-key-file"]||null);
+  if(["plan-retention","retention","plan-retention-rollback","retention-rollback"].includes(a.mode)){
+    const checks=migrationChecks(command,ROOT), rc=repairChecks(command,ROOT);
+    const cb=path.resolve(ROOT,"../../ORCHESTRA/company-brain/.secrets");
+    const keys={ordinary:key,opencode:privateKey(path.join(cb,"OpenCode/ccr.key")),jcode:privateKey(path.join(cb,"J-Code/ccr.key"))};
+    const compactScript=path.join(ROOT,"scripts/compact-request-history.py"), backupRoot=path.join(ROOT,".tmp/release-ccr");
+    const compactCommand=(mode,target,options=[])=>json(command("sudo",["-n","python3",compactScript,mode,"--target-volume",target,...options]));
+    const policy=["--days","3","--timezone","UTC"],rollback=a.mode.endsWith("-rollback");
+    const inspectPlan=()=>{
+      const rows=r.all(), current=rows.find(c=>c.State.Running), target=rows.find(c=>nameOf(c)===PREFIX+"-"+a.slot), volume=volumeOf(current??{});
+      const baseImage=current?r.lookupImage(current.Image):null,candidate=receipt?.image?r.lookupImage(receipt.image):null,targetImage=target?r.lookupImage(target.Image):null;
+      const overrides=current&&baseImage?requiredOverrides(current,baseImage):{};
+      let activity=null,relays=null,net=null,external=null,internal=null,compact=null;
+      try{if(current)activity=checks.audit(rows,current);}catch{}
+      try{relays=rc.discover();}catch{}
+      try{if(current)net=rc.network(current.HostConfig.NetworkMode);}catch{}
+      try{if(key)external=checks.external(key);}catch{}
+      try{if(relays&&Object.values(keys).every(Boolean))internal=rc.verifyInternal(relays,keys);}catch{}
+      try{if(volume){const c=compactCommand("plan",volume,policy);compact={...c,ready:true};}}catch{}
+      const common={rows,state,slot:a.slot,net,relays,activity,connections:checks.connections().blocking,external,internal,compact,keysAvailable:Object.values(keys).every(Boolean)};
+      const plan=rollback?retentionRollbackPlan({...common,oldImage:targetImage}):retentionReleasePlan({...common,receipt,candidate,baseImage,targetImage,overrideNames:Object.keys(overrides)});
+      return {plan,rows,current,target,overrides,volume};
+    };
+    const f=inspectPlan();console.log(JSON.stringify(f.plan,null,2));
+    if(a.mode.startsWith("plan-"))return;
+    need(f.plan.ready&&a.confirm===f.plan.confirm&&a.maintenance==="confirmed","Exact owner-approved retention release or rollback plan required");
+    const lock=openSync(LOCK,"wx",0o600);
+    try{
+      const latest=inspectPlan();need(latest.plan.ready&&latest.plan.confirm===f.plan.confirm,"Retention release state changed");
+      const {plan}=latest;
+      const common={plan,current:latest.current,state,key,writeState,audit:()=>checks.audit(latest.rows,latest.current),
+       socketCheck:closed=>checks.connections(closed).blocking,verifyExternal:()=>checks.external(key),verifyInternal:()=>rc.verifyInternal(rc.discover(),keys),networkProof:id=>rc.proof(id,plan.network)};
+      if(rollback){
+        const result=executeRetentionRollback(r,{...common,old:latest.target,
+          verifyLogical:()=>{const v=compactCommand("plan",latest.volume,policy);need(v.confirm===plan.compact.confirm,"Rollback logical history differs from approved baseline");}});
+        console.log(JSON.stringify(result,null,2));return;
+      }
+      const backup=path.join(backupRoot,"retention-backup-"+plan.confirm),opts=["--backup-dir",backup];
+      const checkBackup=()=>{try{command("sudo",["-n","test","-f",path.join(backup,"manifest.json")]);return true;}catch{return false;}};
+      const verifyCompact=()=>{const v=compactCommand("verify",latest.volume,opts);need(v.verified===true,"Compacted history verification failed");return v;};
+      const result=executeRetentionRelease(r,{...common,target:latest.target,overrides:latest.overrides,
+        compactApply:()=>{const m=compactCommand("apply",latest.volume,[...policy,...opts,"--confirm",plan.compact.confirm]);need(m.verified===true,"Offline compaction backup/apply failed");return {...m,...verifyCompact()};},
+        compactRestore:()=>{if(checkBackup()){const x=compactCommand("restore",latest.volume,[...opts,"--confirm",plan.compact.confirm]);need(x.restored===true,"Pre-compaction restore failed; prior binary stays stopped");}},
+        compactVerify:verifyCompact,
+        verifyFiles:id=>{
+          const code='const fs=require("fs");const p="/data/logs";const s=fs.statSync(p+"/docker-stream.log");const n=fs.statSync(p+"/nginx/access.log");if(!s.isFile()||!s.size||!n.isFile()||!n.size||fs.readlinkSync("/var/log/nginx")!==p+"/nginx"||process.env.CCR_REQUEST_LOG_RETENTION_DAYS!=="3"||Intl.DateTimeFormat().resolvedOptions().timeZone!=="UTC"||!fs.statSync("/data/.pm2/logs").isDirectory())process.exit(1);';
+          command("docker",["exec",id,"node","-e",code]);const cfg=r.get(id).HostConfig.LogConfig;need(cfg.Type==="json-file"&&cfg.Config["max-size"]==="16m"&&cfg.Config["max-file"]==="4","Docker log rotation policy differs");
+        }});
+      console.log(JSON.stringify(result,null,2));return;
+    }finally{closeSync(lock);unlinkSync(LOCK);}
+  }
   if(["plan-history","history"].includes(a.mode)){
     const checks=migrationChecks(command,ROOT), rc=repairChecks(command,ROOT);
     const cb=path.resolve(ROOT,"../../ORCHESTRA/company-brain/.secrets");
