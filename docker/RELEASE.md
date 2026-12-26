@@ -173,3 +173,81 @@ clients; do not bypass the guard.
 
 Full controller verification (fake Docker, no inference):
 `node --test tests/system/{deploy-release,migrate-legacy-release,repair-release-network}.test.mjs`.
+
+## Persistent request and operational journals (history release)
+
+The approved history release used the **exact active** `c60be745` image
+(`sha256:2ac4c3a7…`) plus the narrowly scoped native request retention patch
+and durable service logging layer. The native source snapshot in the existing
+ignored `.tmp/release-ccr` directory was checked against that exact revision;
+only `request-log-store.ts` was changed. The two native bundles
+`server.js` and `request-log-worker.js` were rebuilt with the original
+project build options. The previously fixed gateway bundle remained
+byte-identical. The Docker layer uses the prepared base and the two native
+bundles; `nginx -t` and entrypoint syntax pass during build. The immutable
+candidate receipt is `.tmp/release-ccr/ccr-history-release.json`.
+
+```bash
+make deploy-release MODE=plan-history SLOT=green RECEIPT=.tmp/release-ccr/ccr-history-release.json
+make deploy-release MODE=history SLOT=green RECEIPT=.tmp/release-ccr/ccr-history-release.json CONFIRM=<exact-dry-run-hash> MAINTENANCE=confirmed
+```
+
+The same release lock and exact activity drain check protect the single
+operation. It archives the seven original stopped CCR containers and
+historical service logs into the existing active named `/data` volume,
+then performs the confirmed offline logical history merge with an integrity-
+checked pre-merge backup. The prepared green candidate starts on a distinct
+private address, verifies health, actual logs and complete imported history,
+then stops and restarts as the sole slot on the original fixed address and
+aliases. The stable public endpoint and all three existing internal relay
+paths are checked without generating model tokens. Source containers,
+images and volumes remain stopped and preserved.
+
+Verified actual history release:
+- 744 → **957** requests and their 957 route traces; 1,064 referenced body
+  blobs, and 15,243 → 15,246 accounting events; no duplicated logical
+  records. Native request retention is disabled with the image's
+  `CCR_REQUEST_LOG_RETENTION_DAYS=0`; upstream default remains one day.
+  Authenticated native frontend RPC `/api/ccr/rpc` (`getRequestLogs`) returned HTTP 200, total 957 and oldest 2026-11-10; database integrity and physical body-file counts verified independently. The original historical raw-trace/admission deduplication receipts remain
+  in their old source volumes, where they cannot reanimate old requests.
+- 18 checked compressed service archives (43,220,892 bytes raw); Nginx
+  access/error, exact Docker json-file streams and PM2 logs from distinct
+  historical data volumes. Current PM2 logs were already persistent.
+- Native Nginx logs write to `/data/logs/nginx/` via its original log path;
+  the new access format excludes query strings, authorization, body and
+  referer. Persistent PID1 stdout/stderr writes to
+  `/data/logs/docker-stream.log`; existing native PM2 service logs remain
+  at `/data/.pm2/logs/`. No additional application request payload is
+  serialized by this wrapper.
+- Technical log rotation: max 32 MiB per live log, five retained local
+  generations. Evicted generations are first compressed and gzip-tested
+  into `/data/logs/archive/rotations/`; this rolling archive has its own
+  512 MiB ceiling and oldest archived generations expire only at the
+  configured bound. Imported historical archives are not pruned; a
+  2 GiB ingestion ceiling fails closed instead of silently deleting them.
+  Docker's separate native JSON viewing buffer retains four 16 MiB files;
+  stdout/stderr also persists directly to the data volume. Historic archives
+  and first-run backup are private and may contain sensitive old raw logs.
+- One active `claude-code-router-green`, fixed 10.100.2.3, both original
+  aliases, original named data volume and unchanged existing keys. External
+  catalogues 74/74/74; internal ordinary 74, OpenCode 6/74, J-Code 1/74.
+
+**Rollback:** a failed cutover automatically stops the candidate, preserves
+its stop-time history (including any new activity in a separate private
+quarantine), restores the verified pre-merge backup, reattaches the old
+blue's fixed address and verifies its original routes. Only then may the
+old binary start, because it would otherwise prune older history. Once a
+successful history release accepts traffic, generic rollback to the old
+pruning binary is deliberately blocked: it would lose newly combined/new
+history. The previous image/container and backup are kept; a later owner-
+approved rollback requires a retention-compatible image or a separately
+verified reverse migration/replay of all post-release records, not an
+unconditional restart of the former binary.
+
+Verification commands (no models, no running service change):
+
+```bash
+node --test tests/system/{deploy-release,migrate-legacy-release,repair-release-network,persistent-logs,history-release}.test.mjs
+PYTHONDONTWRITEBYTECODE=1 python3 tests/system/archive-service-history.test.py
+PYTHONDONTWRITEBYTECODE=1 python3 tests/system/test_merge_request_history.py
+```

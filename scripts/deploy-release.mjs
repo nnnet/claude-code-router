@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {migrationPlan,executeMigration,migrationChecks,legacyRollbackPlan,executeLegacyRollback} from "./migrate-legacy-release.mjs";
 import {networkRepairPlan,executeNetworkRepair,repairChecks} from "./repair-release-network.mjs";
+import {historyReleasePlan,executeHistoryRelease} from "./release-persistent-logs.mjs";
 
 const ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const PREFIX = "claude-code-router";
@@ -156,7 +157,7 @@ export function runner(run=command) {
     }
     fail("Health/catalog verification failed (no model generation called)");
   };
-  const launch=({source,slot,image,overrides,publicPort,operationId})=>{
+  const launch=({source,slot,image,overrides,publicPort,operationId,runtimeLogs=false})=>{
     ensureNone();ensureVolumeIdle(volumeOf(source));
     const args=["run","-d","--name",PREFIX+"-"+slot,"--network",source.HostConfig.NetworkMode,
       "--restart",publicPort?source.HostConfig.RestartPolicy.Name:"no",
@@ -164,6 +165,7 @@ export function runner(run=command) {
     const edge=source.NetworkSettings?.Networks?.[source.HostConfig.NetworkMode];
     if(edge?.IPAMConfig?.IPv4Address)args.push("--ip",edge.IPAMConfig.IPv4Address);
     for(const alias of edge?.Aliases??[])args.push("--network-alias",alias);
+    if(runtimeLogs)args.push("--log-driver","json-file","--log-opt","max-size=16m","--log-opt","max-file=4");
     if(operationId)args.push("--label","ccr.release.operation="+operationId);
     for(const k of Object.keys(overrides))args.push("--env",k);
     if(publicPort)for(const b of source.HostConfig.PortBindings["8080/tcp"]) {
@@ -234,7 +236,7 @@ function writeState(value) {
 }
 function main() {
   const a=args(process.argv.slice(2)), r=runner();
-  need(["plan","apply","rollback-plan","rollback","plan-env","prepare-env","plan-migrate","migrate","plan-legacy-rollback","legacy-rollback","plan-network-repair","repair-network"].includes(a.mode),"Unknown MODE");
+  need(["plan","apply","rollback-plan","rollback","plan-env","prepare-env","plan-migrate","migrate","plan-legacy-rollback","legacy-rollback","plan-network-repair","repair-network","plan-history","history"].includes(a.mode),"Unknown MODE");
   const action=a.mode.startsWith("rollback")?"rollback":"apply";
   const receiptPath=path.resolve(a.receipt);
   need(receiptPath.startsWith(ROOT+path.sep),"Prepared receipt must be inside CCR project");
@@ -269,6 +271,51 @@ function main() {
     return;
   }
   const centralEnv=a["env-source"]==="file"?readPrivateEnv(a["release-env"]||ENV_PATH):{}, key=privateKey(a["verify-key-file"]||null);
+  if(["plan-history","history"].includes(a.mode)){
+    const checks=migrationChecks(command,ROOT), rc=repairChecks(command,ROOT);
+    const cb=path.resolve(ROOT,"../../ORCHESTRA/company-brain/.secrets");
+    const keys={ordinary:key,opencode:privateKey(path.join(cb,"OpenCode/ccr.key")),jcode:privateKey(path.join(cb,"J-Code/ccr.key"))};
+    const history=path.join(ROOT,"scripts/merge-request-history.py"), backupRoot=path.join(ROOT,".tmp/release-ccr");
+    const historyCommand=(mode,target,sources=[],options=[])=>json(command("sudo",["-n","python3",history,mode,"--target-volume",target,...sources.flatMap(v=>["--source-volume",v]),...options]));
+    const inspectPlan=()=>{
+      const rows=r.all(), current=rows.find(c=>c.State.Running), target=volumeOf(current??{});
+      const sources=[...new Set(rows.map(volumeOf).filter(v=>v&&v!==target))].sort();
+      const baselineImage=current?r.lookupImage(current.Image):null, candidate=receipt?.image?r.lookupImage(receipt.image):null;
+      const overrides=current&&baselineImage?requiredOverrides(current,baselineImage):{};
+      let activity=null,relays=null,net=null,external=null,internal=null,merge=null;
+      try{if(current)activity=checks.audit(rows,current);}catch{}
+      try{relays=rc.discover();}catch{}
+      try{if(current)net=rc.network(current.HostConfig.NetworkMode);}catch{}
+      try{if(key)external=checks.external(key);}catch{}
+      try{if(relays&&Object.values(keys).every(Boolean))internal=rc.verifyInternal(relays,keys);}catch{}
+      try{if(target&&sources.length)merge={...historyCommand("plan",target,sources),ready:true};}catch{}
+      const plan=historyReleasePlan({rows,state,slot:a.slot,receipt,candidate,net,relays,activity,connections:checks.connections().blocking,external,internal,merge,overrideNames:Object.keys(overrides),keysAvailable:Object.values(keys).every(Boolean)});
+      return {plan,rows,current,overrides,relays};
+    };
+    const f=inspectPlan();console.log(JSON.stringify(f.plan,null,2));
+    if(a.mode==="plan-history")return;
+    need(f.plan.ready&&a.confirm===f.plan.confirm&&a.maintenance==="confirmed","Exact owner-approved history release plan required");
+    const lock=openSync(LOCK,"wx",0o600);
+    try{
+      const latest=inspectPlan();need(latest.plan.ready&&latest.plan.confirm===f.plan.confirm,"History release state changed");
+      const {plan}=latest,backup=path.join(backupRoot,"history-backup-"+plan.confirm);
+      const opts=["--backup-dir",backup];
+      const checkBackup=()=>{try{command("sudo",["-n","test","-f",path.join(backup,"manifest.json")]);return true;}catch{return false;}};
+      const verifyMerge=()=>{const v=historyCommand("verify",plan.target_volume,[],opts);need(v.verified===true,"History content verification failed");return v;};
+      const result=executeHistoryRelease(r,{plan,current:latest.current,state,key,overrides:latest.overrides,writeState,
+        audit:()=>checks.audit(latest.rows,latest.current),socketCheck:closed=>checks.connections(closed).blocking,
+        archive:()=>json(command("sudo",["-n","python3",path.join(ROOT,"scripts/archive-service-history.py"),"--target-volume",plan.target_volume,"--expected-ids",...plan.sources.map(c=>c.id)])),
+        mergeApply:()=>{const m=historyCommand("apply",plan.target_volume,plan.source_volumes,[...opts,"--confirm",plan.merge.confirm]);need(m.applied===true,"Offline history apply failed");return {...m,...verifyMerge()};},
+        mergeRestore:()=>{if(checkBackup()){const x=historyCommand("restore",plan.target_volume,[],[...opts,"--confirm",plan.merge.confirm]);need(x.restored===true,"Pre-merge restore failed; old pruning binary stays stopped");}},
+        mergeVerify:verifyMerge,
+        verifyFiles:id=>{
+          const code='const fs=require("fs");const p="/data/logs";const s=fs.statSync(p+"/docker-stream.log");const n=fs.statSync(p+"/nginx/access.log");if(!s.isFile()||!s.size||!n.isFile()||!n.size||fs.readlinkSync("/var/log/nginx")!==p+"/nginx"||process.env.CCR_REQUEST_LOG_RETENTION_DAYS!=="0"||!fs.statSync("/data/.pm2/logs").isDirectory())process.exit(1);';
+          command("docker",["exec",id,"node","-e",code]);const cfg=r.get(id).HostConfig.LogConfig;need(cfg.Type==="json-file"&&cfg.Config["max-size"]==="16m"&&cfg.Config["max-file"]==="4","Docker log rotation policy differs");
+        },
+        verifyExternal:()=>checks.external(key),verifyInternal:()=>rc.verifyInternal(rc.discover(),keys),networkProof:id=>rc.proof(id,plan.network)});
+      console.log(JSON.stringify(result,null,2));return;
+    }finally{closeSync(lock);unlinkSync(LOCK);}
+  }
   if(["plan-network-repair","repair-network"].includes(a.mode)){
     const checks=migrationChecks(command,ROOT), rc=repairChecks(command,ROOT);
     const cb=path.resolve(ROOT,"../../ORCHESTRA/company-brain/.secrets");
