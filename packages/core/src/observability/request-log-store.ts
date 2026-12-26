@@ -1579,7 +1579,22 @@ export class RequestLogStore {
     }
     pruneRawTraceEvents(database, now.getTime());
 
-    const cutoff = floorDay(now).toISOString();
+    // Keep today's rows by default (upstream behavior). Deployments can opt
+    // into a longer retention window or 0 for persistent request history.
+    // Invalid settings fail closed instead of silently deleting old records.
+    const configuredDays = process.env.CCR_REQUEST_LOG_RETENTION_DAYS;
+    const days = configuredDays === undefined ? 1 : Number(configuredDays);
+    if ((configuredDays !== undefined && !/^\d+$/.test(configuredDays))
+      || !Number.isSafeInteger(days) || days < 0) {
+      throw new Error("Invalid CCR_REQUEST_LOG_RETENTION_DAYS; expected a non-negative integer");
+    }
+    if (days === 0) {
+      this.lastRetentionCleanupDay = dayKey;
+      return;
+    }
+    const retentionStart = floorDay(now);
+    retentionStart.setDate(retentionStart.getDate() - (days - 1));
+    const cutoff = retentionStart.toISOString();
     const staleCount = firstNumber(
       queryRows(
         database,
