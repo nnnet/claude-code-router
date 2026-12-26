@@ -29,9 +29,9 @@ function successResponse(body) {
 
 // Exercise both the public CCR proxy and its core plugin, not just gateway headers.
 async function run(providerFactory, probes, options = {}) {
-  const root = mkdtempSync(path.join(os.tmpdir(), "ccr-credential-routing-"));
+  const root = mkdtempSync(path.join(options.fixtureRoot ?? os.tmpdir(), "ccr-credential-routing-"));
   const calls = [];
-  let gateway, host, failure;
+  let gateway, host, failure, fixture;
   const upstream = createServer(async (req, res) => {
     let text = "";
     for await (const chunk of req) text += chunk;
@@ -61,6 +61,19 @@ async function run(providerFactory, probes, options = {}) {
       const status = failure === "config-error" ? 500 : typeof failure === "number" ? failure : 401;
       res.writeHead(status, { "content-type": "application/json", "retry-after": "0" });
       res.end(JSON.stringify({ error: { message: failure === "config-error" ? "DEVIN_AGENTIC_HOME must be an absolute path inside the bridge sandbox" : `synthetic ${status}` } }));
+      return;
+    }
+    if (fixture) {
+      assert.ok(req.url.endsWith("/responses"), "fixture must route through native Responses");
+      assert.equal(body.stream, true);
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      for (const event of fixture(body)) {
+        const wire = `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+        // Split each event so conversion is exercised on realistic chunks.
+        res.write(wire.slice(0, Math.floor(wire.length / 2)));
+        res.write(wire.slice(Math.floor(wire.length / 2)));
+      }
+      res.end();
       return;
     }
     if (req.url.startsWith("/native") && body.stream) {
@@ -123,6 +136,7 @@ async function run(providerFactory, probes, options = {}) {
     const publicUrl = await listen(host);
     for (const probe of probes) {
       failure = probe.failure;
+      fixture = probe.fixture;
       const start = calls.length;
       const response = await fetch((probe.coreOnly ? gatewayUrl : publicUrl) + probe.path, { method: "POST",
         headers: { "content-type": "application/json", "user-agent": "routing-regression", ...(probe.coreOnly ? { [coreGatewayAuthHeader]: "auth" } : {}), ...probe.headers }, body: JSON.stringify(probe.body) });
@@ -293,4 +307,57 @@ test("#1917 virtual-model streams preserve a terminal upstream error", { skip: !
       baseModel: { mode: "fixed", fixedModel: "virtual-provider/pool-model" }, tools: [],
       execution: { mode: "tool_loop", maxTurns: 2, maxToolCalls: 2, clientToolsPolicy: "passthrough", streamMode: "optimistic" },
       materialization: { enabled: true, includeInGatewayModels: true } }] });
+});
+
+// The actual Company Brain failure was a completed Responses function_call
+// relayed as Anthropic end_turn. The tool block remained present, so the
+// strict client could not safely execute it. No provider traffic leaves loopback.
+test("Responses completed function calls take precedence over generic stop hints in Anthropic SSE", { skip: !process.env.CCR_TEST_GATEWAY_ENTRY, timeout: 30000 }, async () => {
+  const fixtures = [
+    { name: "completed function call after reasoning hint", count: 1, itemReason: "end_turn", expected: "tool_use" },
+    { name: "completed parallel calls with response stop hint", count: 2, finishReason: "stop", expected: "tool_use" },
+    { name: "completed tool without extra hints", count: 1, expected: "tool_use" },
+    { name: "ordinary message", count: 0, finishReason: "stop", expected: "end_turn" },
+    { name: "incomplete response remains max_tokens", count: 1, incomplete: true, expected: "max_tokens" }
+  ];
+  const probes = fixtures.flatMap(scenario => [false, true].map(coreOnly => {
+    const p = probe("responses-fixture/pool-model", undefined, "/v1/messages", true);
+    p.coreOnly = coreOnly;
+    p.name = scenario.name + (coreOnly ? " core" : " public");
+    p.body.tools = [{ name: "fixture_read", input_schema: { type: "object" } }];
+    p.fixture = body => {
+      const output = [{ id: "rs_fixture", type: "reasoning", status: "completed",
+        summary: [], ...(scenario.itemReason ? { stop_reason: scenario.itemReason } : {}) }];
+      for (let i = 0; i < scenario.count; i++) output.push({ id: "fc_fixture_" + i, call_id: "call_fixture_" + i,
+        type: "function_call", status: scenario.incomplete ? "incomplete" : "completed", name: "fixture_read",
+        arguments: JSON.stringify({ item: i }) });
+      if (!scenario.count) output.push({ id: "msg_fixture", type: "message", role: "assistant", status: "completed",
+        content: [{ type: "output_text", text: "done" }] });
+      const base = { id: "resp_fixture", object: "response", model: body.model, status: "in_progress", output: [] };
+      const terminal = { ...base, status: scenario.incomplete ? "incomplete" : "completed", output,
+        ...(scenario.finishReason ? { finish_reason: scenario.finishReason } : {}),
+        ...(scenario.incomplete ? { incomplete_details: { reason: "max_output_tokens" } } : {}),
+        usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 } };
+      return [{ type: "response.created", response: base }, { type: scenario.incomplete ? "response.incomplete" : "response.completed", response: terminal }];
+    };
+    p.assertResponse = text => {
+      const events = text.split(/\r?\n/).filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
+      const deltas = events.filter(e => e.type === "message_delta");
+      assert.equal(deltas.length, 1, p.name);
+      assert.equal(deltas[0].delta.stop_reason, scenario.expected, p.name);
+      assert.equal(events.filter(e => e.type === "message_stop").length, 1, p.name);
+      const tools = events.filter(e => e.type === "content_block_start" && e.content_block?.type === "tool_use");
+      if (scenario.incomplete) {
+        assert.equal(tools.length, 0, "incomplete calls must not execute");
+      } else {
+        assert.equal(tools.length, scenario.count, p.name);
+        assert.equal(new Set(tools.map(e => e.content_block.id)).size, scenario.count, "distinct tool IDs");
+        for (const tool of tools) assert.ok(events.some(e => e.type === "content_block_stop" && e.index === tool.index), "tool block closed");
+      }
+    };
+    return p;
+  }));
+  await run(url => [{ id: "responses-fixture", name: "Responses Fixture", type: "openai_responses",
+    api_base_url: url + "/v1", api_key: "test-only", models: ["pool-model"] }], probes,
+    { fixtureRoot: path.resolve("test-results") });
 });

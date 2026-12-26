@@ -1,0 +1,92 @@
+diff --git a/src/gateway/streaming-conversion.ts b/src/gateway/streaming-conversion.ts
+--- a/src/gateway/streaming-conversion.ts
++++ b/src/gateway/streaming-conversion.ts
+@@ -5077,9 +5077,29 @@
+     updateAnthropicRelayUsage(state, isObject(response?.usage) ? response.usage : undefined, 'openai');
+     const reasoningFrames = emitAnthropicResponsesReasoningBlocks(state, response);
+     collectOpenAIResponsesToolCalls(state, response);
+ 
+-    state.finishReason = asString(response?.finish_reason) || extractResponsesFinishReason(response);
++    const finishReason = asString(response?.finish_reason) || extractResponsesFinishReason(response);
++    // Responses reasoning/message items and some compatible providers carry a
++    // generic stop hint even when a completed client function call is present.
++    // Anthropic must stop for that call, not report end_turn. Do not repair
++    // incomplete responses or overwrite explicit length/other stop reasons.
++    const completedClientCall =
++      eventType === 'response.completed' &&
++      asString(response?.status) === 'completed' &&
++      Array.isArray(response?.output) &&
++      response.output.some((item) =>
++        isObject(item) &&
++        (asString(item.type) === 'function_call' || asString(item.type) === 'tool_call') &&
++        asString(item.status) === 'completed' &&
++        Boolean(asString(item.name)) &&
++        Boolean(asString(item.call_id) || asString(item.id))
++      );
++    state.finishReason =
++      completedClientCall &&
++      (!finishReason || ['stop', 'end_turn', 'completed'].includes(finishReason.toLowerCase()))
++        ? 'tool_use'
++        : finishReason;
+     return [
+       ...reasoningFrames,
+       ...flushPendingAnthropicToolCalls(state),
+       ...finalizeAnthropicRelay(state)
+diff --git a/src/gateway/routes.test.ts b/src/gateway/routes.test.ts
+--- a/src/gateway/routes.test.ts
++++ b/src/gateway/routes.test.ts
+@@ -1020,8 +1020,54 @@
+       expect(response.body).toContain(
+         '"type":"input_json_delta","partial_json":"{\\"query\\":\\"calendar\\"}"'
+       );
+       expect(response.body).toContain('"stop_reason":"tool_use"');
++    } finally {
++      await app.close();
++    }
++  });
++
++  it.each([
++    { count: 1, itemReason: 'end_turn', expected: 'tool_use' },
++    { count: 2, responseReason: 'stop', expected: 'tool_use' },
++    { count: 0, responseReason: 'stop', expected: 'end_turn' }
++  ])('relays completed Responses calls as Anthropic $expected despite generic stop hints', async ({ count, itemReason, responseReason, expected }) => {
++    const output: Record<string, unknown>[] = [
++      { id: 'rs_test', type: 'reasoning', status: 'completed', summary: [],
++        ...(itemReason ? { stop_reason: itemReason } : {}) }
++    ];
++    for (let index = 0; index < count; index += 1) {
++      output.push({ id: `fc_${index}`, call_id: `call_${index}`, type: 'function_call',
++        status: 'completed', name: 'lookup', arguments: JSON.stringify({ index }) });
++    }
++    if (!count) {
++      output.push({ id: 'msg_test', type: 'message', role: 'assistant', status: 'completed',
++        content: [{ type: 'output_text', text: 'done' }] });
++    }
++    const response = { id: 'resp_test', object: 'response', status: 'completed', model: 'test-model',
++      output, ...(responseReason ? { finish_reason: responseReason } : {}),
++      usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 } };
++    const fetchMock = vi.fn(async () => createSseResponse([
++      `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response })}\n\n`
++    ]));
++    vi.stubGlobal('fetch', fetchMock as typeof fetch);
++    const app = Fastify({ logger: false });
++    registerGatewayRoutes(app,
++      createConfig([createProviderConfig('openai-main', 'openai_responses', ['test-model'])]),
++      createGatewayRuntime());
++    await app.ready();
++    try {
++      const result = await app.inject({ method: 'POST', url: '/v1/messages',
++        headers: { 'content-type': 'application/json', 'x-target-provider': 'openai-main',
++          'anthropic-version': '2023-06-01' },
++        payload: { model: 'test-model', max_tokens: 128, stream: true,
++          messages: [{ role: 'user', content: 'fixture' }],
++          tools: [{ name: 'lookup', input_schema: { type: 'object' } }] } });
++      expect(result.statusCode).toBe(200);
++      expect(result.body).toContain(`"stop_reason":"${expected}"`);
++      expect(result.body.match(/"type":"tool_use"/g) ?? []).toHaveLength(count);
++      expect(result.body).toContain('event: message_stop');
++      expect(fetchMock).toHaveBeenCalledTimes(1);
+     } finally {
+       await app.close();
+     }
+   });
