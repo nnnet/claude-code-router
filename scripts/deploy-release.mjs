@@ -1,9 +1,11 @@
-/** Owner-host, one-copy CCR release control. Never migrates legacy ingress. */
+/** Owner-host, one-copy CCR release control, including an explicit exact legacy migration. */
 import { execFileSync } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, statSync, openSync, closeSync, unlinkSync, writeFileSync, renameSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {migrationPlan,executeMigration,migrationChecks,legacyRollbackPlan,executeLegacyRollback} from "./migrate-legacy-release.mjs";
+import {networkRepairPlan,executeNetworkRepair,repairChecks} from "./repair-release-network.mjs";
 
 const ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const PREFIX = "claude-code-router";
@@ -79,6 +81,7 @@ export function topology(rows) {
 export function releasePlan({rows,images,receipt,slot,centralEnv={},envSource="live",connections,verifyKeyAvailable,rollbackState=null,action="apply"}) {
   const t=topology(rows), blockers=[...t.blockers];
   const current=t.current;
+  if(rollbackState?.network_repair || Object.values(current?.NetworkSettings?.Networks??{}).some(e=>e.IPAMConfig?.IPv4Address)) blockers.push("Static network edge requires separately verified slot transfer; generic canonical apply/rollback blocked");
   const source=current??t.active.find(c=>images[c.Image]?.Config?.Labels?.["org.opencontainers.image.revision"]===receipt?.base);
   const image=source?images[source.Image]:null;
   const overrides=image?requiredOverrides(source,image):{};
@@ -137,7 +140,10 @@ export function runner(run=command) {
   const stop=id=>docker("stop","--time","30",id);
   const remove=id=>docker("rm",id);
   const start=id=>{ensureNone();docker("start",id);};
+  const startLegacy=(id,allowed)=>{need(allowed.includes(id)&&active().every(c=>allowed.includes(c.Id)),"Unexpected application active during exact legacy restoration");docker("start",id);};
   const get=id=>json(docker("inspect",id))[0];
+  const disconnectNetwork=(network,id)=>docker("network","disconnect",network,id);
+  const connectNetwork=(network,id,ip,aliases=[])=>docker("network","connect",...(ip?["--ip",ip]:[]),...aliases.flatMap(a=>["--alias",a]),network,id);
   const verify=(id,key,publicPort=false)=> {
     const code='const u=process.env.CCR_VERIFY_ORIGIN; (async()=>{const h=await fetch(u+"/health",{signal:AbortSignal.timeout(3000)}); if(!h.ok) process.exit(2); const r=await fetch(u+"/v1/models",{headers:{Authorization:"Bearer "+process.env.CCR_VERIFY_KEY},signal:AbortSignal.timeout(5000)}); if(!r.ok) process.exit(3); const j=await r.json(); if(!Array.isArray(j.data)||!j.data.length)process.exit(4); console.log("health and catalog ok ("+j.data.length+")")})().catch(()=>process.exit(5))';
     for(let i=0;i<30;i++) {
@@ -155,6 +161,9 @@ export function runner(run=command) {
     const args=["run","-d","--name",PREFIX+"-"+slot,"--network",source.HostConfig.NetworkMode,
       "--restart",publicPort?source.HostConfig.RestartPolicy.Name:"no",
       "--mount","type=volume,source="+volumeOf(source)+",target=/data"];
+    const edge=source.NetworkSettings?.Networks?.[source.HostConfig.NetworkMode];
+    if(edge?.IPAMConfig?.IPv4Address)args.push("--ip",edge.IPAMConfig.IPv4Address);
+    for(const alias of edge?.Aliases??[])args.push("--network-alias",alias);
     if(operationId)args.push("--label","ccr.release.operation="+operationId);
     for(const k of Object.keys(overrides))args.push("--env",k);
     if(publicPort)for(const b of source.HostConfig.PortBindings["8080/tcp"]) {
@@ -166,7 +175,7 @@ export function runner(run=command) {
     return run("docker",args,overrides).trim();
   };
   const connections=()=>{try{return run("ss",["-Htn","state","established"]).split(/\n/).filter(line=>/:(?:3458|32768|32769|32770)(?:\s|$)/.test(line)).length;}catch{return null;}};
-  return {all,lookupImage,active,ensureNone,ensureVolumeIdle,stop,remove,start,get,verify,launch,connections};
+  return {all,lookupImage,active,ensureNone,ensureVolumeIdle,stop,remove,start,startLegacy,get,disconnectNetwork,connectNetwork,verify,launch,connections};
 }
 
 export function executeApply(r,{plan,source,slot,image,overrides,key,writeState}) {
@@ -225,7 +234,7 @@ function writeState(value) {
 }
 function main() {
   const a=args(process.argv.slice(2)), r=runner();
-  need(["plan","apply","rollback-plan","rollback","plan-env","prepare-env"].includes(a.mode),"MODE must be plan, apply, rollback-plan, rollback, plan-env or prepare-env");
+  need(["plan","apply","rollback-plan","rollback","plan-env","prepare-env","plan-migrate","migrate","plan-legacy-rollback","legacy-rollback","plan-network-repair","repair-network"].includes(a.mode),"Unknown MODE");
   const action=a.mode.startsWith("rollback")?"rollback":"apply";
   const receiptPath=path.resolve(a.receipt);
   need(receiptPath.startsWith(ROOT+path.sep),"Prepared receipt must be inside CCR project");
@@ -260,6 +269,94 @@ function main() {
     return;
   }
   const centralEnv=a["env-source"]==="file"?readPrivateEnv(a["release-env"]||ENV_PATH):{}, key=privateKey(a["verify-key-file"]||null);
+  if(["plan-network-repair","repair-network"].includes(a.mode)){
+    const checks=migrationChecks(command,ROOT), rc=repairChecks(command,ROOT);
+    const cb=path.resolve(ROOT,"../../ORCHESTRA/company-brain/.secrets");
+    const keys={ordinary:key,opencode:privateKey(path.join(cb,"OpenCode/ccr.key")),jcode:privateKey(path.join(cb,"J-Code/ccr.key"))};
+    const inspectPlan=()=>{
+      const rows=r.all(), current=rows.find(c=>c.Id===state?.new_id);
+      let activity=null,relays=null,net=null,external=null;
+      try{if(current?.State.Running)activity=checks.audit(rows,current);}catch{}
+      try{relays=rc.discover();}catch{}
+      try{if(current)net=rc.network(current.HostConfig.NetworkMode);}catch{}
+      try{if(key)external=checks.external(key);}catch{}
+      const plan=networkRepairPlan({rows,state,net,relays,activity,connections:checks.connections().blocking,external,keysAvailable:Object.values(keys).every(Boolean)});
+      return {plan,rows,current,relays};
+    };
+    const f=inspectPlan();console.log(JSON.stringify(f.plan,null,2));
+    if(a.mode==="plan-network-repair")return;
+    need(f.plan.ready&&a.confirm===f.plan.confirm&&a.maintenance==="confirmed","Exact owner-approved network repair plan required");
+    const lock=openSync(LOCK,"wx",0o600);
+    try{
+      const latest=inspectPlan();need(latest.plan.ready&&latest.plan.confirm===f.plan.confirm,"Network repair state changed");
+      const result=executeNetworkRepair(r,{plan:latest.plan,current:latest.current,state,key,writeState,
+        audit:()=>checks.audit(latest.rows,latest.current),socketCheck:closed=>checks.connections(closed).blocking,
+        verifyExternal:()=>checks.external(key),networkProof:()=>rc.proof(latest.current.Id,latest.plan.network),
+        verifyInternal:()=>rc.verifyInternal(rc.discover(),keys)});
+      console.log(JSON.stringify(result,null,2));return;
+    }finally{closeSync(lock);unlinkSync(LOCK);}
+  }
+  if(["plan-legacy-rollback","legacy-rollback"].includes(a.mode)){
+    const checks=migrationChecks(command,ROOT);
+    const inspectPlan=()=>{
+      const rows=r.all(),current=rows.find(c=>c.Id===state?.new_id),old=rows.find(c=>c.Id===state?.old_id),ingress=rows.find(c=>c.Id===state?.ingress_id);
+      let activity=null,ingressEvidence=null,externalEvidence=null;
+      try{if(current?.State.Running)activity=checks.audit(rows,current);}catch{}
+      try{if(ingress&&!ingress.State.Running)ingressEvidence=checks.stoppedIngressEvidence(ingress);}catch{}
+      try{if(key)externalEvidence=checks.external(key);}catch{}
+      return {plan:legacyRollbackPlan({rows,state,activity,connections:checks.connections().blocking,externalEvidence,ingressEvidence,verifyKeyAvailable:Boolean(key),slot:a.slot}),rows,current,old,ingress};
+    };
+    const f=inspectPlan();console.log(JSON.stringify(f.plan,null,2));
+    if(a.mode==="plan-legacy-rollback")return;
+    need(f.plan.ready&&a.confirm===f.plan.confirm&&a.maintenance==="confirmed","Exact owner-approved rollback plan required");
+    const lock=openSync(LOCK,"wx",0o600);
+    try{
+      const latest=inspectPlan();need(latest.plan.ready&&latest.plan.confirm===f.plan.confirm,"Rollback state changed");
+      const rc=repairChecks(command,ROOT), cb=path.resolve(ROOT,"../../ORCHESTRA/company-brain/.secrets");
+      const keys={ordinary:key,opencode:privateKey(path.join(cb,"OpenCode/ccr.key")),jcode:privateKey(path.join(cb,"J-Code/ccr.key"))};
+      if(state.network_repair)need(Object.values(keys).every(Boolean),"Existing internal relay verification keys required for repaired edge rollback");
+      const result=executeLegacyRollback(r,{plan:latest.plan,current:latest.current,old:latest.old,ingress:latest.ingress,state,key,
+        audit:()=>checks.audit(latest.rows,latest.current),socketCheck:closed=>checks.connections(closed).blocking,
+        verifyExternal:()=>checks.external(key),writeState,verifyInternal:()=>rc.verifyInternal(rc.discover(),keys),
+        networkProof:id=>rc.proof(id,state.network_repair.network)});
+      console.log(JSON.stringify(result,null,2));return;
+    }finally{closeSync(lock);unlinkSync(LOCK);}
+  }
+  if(["plan-migrate","migrate"].includes(a.mode)){
+    const checks=migrationChecks(command,ROOT);
+    const inspectPlan=()=>{
+      const rows=r.all(),images={};
+      for(const id of new Set([...rows.map(c=>c.Image),receipt?.image].filter(Boolean)))images[id]=r.lookupImage(id);
+      const old=rows.find(c=>nameOf(c)==="claude-code-router-green-463bbf94"&&c.State.Running);
+      const ingress=rows.find(c=>nameOf(c)==="claude-code-router"&&c.State.Running);
+      const stale=rows.filter(c=>["claude-code-router-green-bd60603d","claude-code-router-green-20261218-105637"].includes(nameOf(c))&&c.State.Running);
+      let ingressEvidence=null,activity=null,externalEvidence=null;
+      try{if(ingress)ingressEvidence=checks.ingressEvidence(ingress);}catch{}
+      try{if(old)activity=checks.audit(rows,old);}catch{}
+      try{if(key)externalEvidence=checks.external(key);}catch{}
+      const plan=migrationPlan({rows,images,receipt,slot:a.slot,activity,connections:checks.connections().blocking,ingressEvidence,externalEvidence,verifyKeyAvailable:Boolean(key),envSource:a["env-source"],centralEnv});
+      return {plan,old,ingress,stale,rows,images};
+    };
+    const first=inspectPlan();
+    console.log(JSON.stringify(first.plan,null,2));
+    if(a.mode==="plan-migrate")return;
+    need(first.plan.ready,"Migration blocked; no container changed");
+    need(a.confirm===first.plan.confirm&&a.maintenance==="confirmed","Exact plan-migrate CONFIRM and approved maintenance required");
+    const lock=openSync(LOCK,"wx",0o600);
+    try{
+      const latest=inspectPlan();
+      need(latest.plan.ready&&latest.plan.confirm===first.plan.confirm,"Live topology/activity changed; no container changed");
+      const before=requiredOverrides(first.old,first.images[first.old.Image]), now=requiredOverrides(latest.old,latest.images[latest.old.Image]);
+      need(Object.keys(now).length===Object.keys(before).length&&Object.keys(now).every(k=>same(now[k],before[k])),"Existing live environment drifted");
+      if(a["env-source"]==="file"){
+        const current=readPrivateEnv(a["release-env"]||ENV_PATH);
+        need(Object.keys(now).every(k=>same(now[k],current[k])),"Canonical env file drifted");
+      }
+      const result=executeMigration(r,{plan:latest.plan,old:latest.old,ingress:latest.ingress,stale:latest.stale,overrides:now,key,writeState,
+        audit:closed=>checks.audit(latest.rows,latest.old,closed),verifyExternal:()=>checks.external(key),socketCheck:closed=>checks.connections(closed).blocking});
+      console.log(JSON.stringify(result,null,2));return;
+    }finally{closeSync(lock);unlinkSync(LOCK);}
+  }
   const plan=releasePlan({rows,images,receipt,slot:a.slot,centralEnv,envSource:a["env-source"],connections:r.connections(),verifyKeyAvailable:Boolean(key),rollbackState:state,action});
   console.log(JSON.stringify(plan,null,2));
   if(a.mode.endsWith("plan")||a.mode==="plan")return;

@@ -1,11 +1,13 @@
 # CCR one-copy release preparation
 
-This operation is **not a migration of the old ingress**. It refuses to stop
-or start anything while legacy CCR containers are active. It supports a
-canonical future layout with one healthy `claude-code-router-blue` or
+Canonical `MODE=apply` refuses to stop or start anything while legacy CCR
+containers are active. An explicitly approved first migration of the exact
+audited old layout uses `MODE=plan-migrate` / `MODE=migrate`. The usual
+operation supports one healthy `claude-code-router-blue` or
 `claude-code-router-green`, a single /data volume, and stable port 3458
 published to the image's existing Nginx (8080). No second serving copy is
-started. This controller is tested with fake Docker, not with a live cutover.
+started. The first migration ran successfully on Raider on 2026-12-26. Fake Docker
+regressions also cover failures and rollback; a live rollback was not invoked.
 
 ## Read-only checks
 
@@ -51,7 +53,7 @@ all five base layers of the deployed image. Image
 The actual image's bundled gateway passed all ten synthetic public/core SSE
 wire probes. No service container or model request was started in production.
 
-## Actual legacy service layout: explicit blocker
+## Previous legacy service layout and completed one-copy migration
 
 Host 3458 is bound by the container named `claude-code-router`. Its live
 Nginx configuration `/etc/nginx/conf.d/00-ccr-green-traffic.conf` has
@@ -65,7 +67,7 @@ model server. Legacy application ports:
 - 32770: green-bd60603d, last request log Dec 18.
 - 3458: the original published Nginx ingress.
 
-All four are running. The old private rollout scripts intentionally keep
+All four were running before migration. The old private rollout scripts intentionally keep
 the original ingress and multiple application containers active and are
 not a valid one-copy operation. Current tracked Compose has a fixed
 container name and loopback port binding. Do **not** call it to cut over.
@@ -75,7 +77,12 @@ intermittent clients must be assessed again before downtime. Company
 Brain/OpenViking/Swarm/T3/Orca depend on stable 3458 (OpenViking 3459 relay
 forwards to 3458).
 
-**Next step requires a separately approved maintenance window**: establish
+The initial migration required a separately approved maintenance window:
+```bash
+make deploy-release MODE=plan-migrate SLOT=blue
+make deploy-release MODE=migrate SLOT=blue CONFIRM=<exact-dry-run-hash> MAINTENANCE=confirmed
+```
+Establish
 no active model tasks, disable new admissions and drain established requests;
 retain the exact ingress container/configuration and old serving green image
 and data; reconcile the stale two legacy copies only after their clients
@@ -85,9 +92,27 @@ names and direct stable port binding, with one application at a time,
 then verify health and GET /v1/models. If initial migration fails, stop the
 candidate first and restore the exact old green and original ingress
 together, preserving the old route and volume. Never run old and candidate
-simultaneously. This initial migration has **not** been executed or
-fault-injected against real infrastructure; automation below deliberately
-refuses the current four-container layout.
+simultaneously. Actual execution completed with exactly one healthy `claude-code-router-blue`
+using the immutable prepared candidate, original serving data volume/network,
+and unchanged seven environment values. Local, Tailscale, and OpenViking
+relay GET catalogues each returned 74 models. The four original containers
+were stopped, not removed; their images, volumes, and original ingress
+configuration remain available. No key was copied, rotated, or written to
+a new file; no model generation occurred. The exact live state is in the
+ignored `.tmp/ccr-release-state.json` receipt.
+
+To preview/execute an explicitly approved **rollback to the exact previous
+green + original ingress** (the two historical inactive copies stay stopped):
+```bash
+make deploy-release MODE=plan-legacy-rollback SLOT=green
+make deploy-release MODE=legacy-rollback SLOT=green CONFIRM=<exact-dry-run-hash> MAINTENANCE=confirmed
+```
+The rollback-plan verifies stopped container IDs, image, shared volume,
+unchanged original ingress SHA, and zero active tasks/requests before action.
+It stops the new sole application before restoring the original pair. If
+restoration fails, it stops that pair and restarts the known candidate.
+No actual rollback was performed after successful migration; both directions
+were checked with fake commands.
 
 ## Canonical one-copy operation after separately verified migration
 
@@ -114,5 +139,37 @@ Previous stopped slot is preserved; future reuse requires reconciliation
 rather than silent deletion. This does not claim a schema-changing upgrade
 can reuse storage without a reviewed migration/backup.
 
-Test the controller with `node --test tests/system/deploy-release.test.mjs`
+Test the controller with
+`node --test tests/system/deploy-release.test.mjs tests/system/migrate-legacy-release.test.mjs`
 (fake Docker; never contacts live service).
+
+## Stable internal network edge (verified after migration)
+
+The existing three Company Brain relays use the historical CCR address
+`10.100.2.3:8080` on `claude-code-router_default`. After the first migration
+the new blue container was temporarily dynamically addressed at .2. This was
+corrected with the guarded operation below, with the same container ID, image,
+volume and host bindings; no application or relay elsewhere was restarted:
+
+```bash
+make deploy-release MODE=plan-network-repair SLOT=blue
+make deploy-release MODE=repair-network SLOT=blue CONFIRM=<exact-dry-run-hash> MAINTENANCE=confirmed
+```
+
+The stable address and original aliases `ccr`, `claude-code-router` are now
+attached to the active blue slot. The operation tests internal relay paths,
+external routes and health without inference, and restores the former network
+attachment if verification fails. Verified ordinary catalog 74; OpenCode
+approved catalog 6, upstream 74; J-Code approved catalog 1, upstream 74;
+both aliases resolve. Local, Tailscale and OpenViking relay each 74.
+
+The exact legacy rollback mode transfers this stable network address and
+aliases to the preserved original ingress only after stopping blue, and
+restores blue's address on failure. Fake tests verify both directions.
+Generic canonical apply/rollback is deliberately blocked for a static
+network attachment until its cross-slot transfer is separately validated
+and the legacy rollback copies are reconciled. This protects existing
+clients; do not bypass the guard.
+
+Full controller verification (fake Docker, no inference):
+`node --test tests/system/{deploy-release,migrate-legacy-release,repair-release-network}.test.mjs`.
