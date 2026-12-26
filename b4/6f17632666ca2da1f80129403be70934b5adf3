@@ -1,0 +1,30 @@
+docker/RELEASE.md
+  h_e36c3d654edcfe 254-326
+docker/retention-logs.Dockerfile
+  h_e36c3d654edcfe 1-9
+packages/core/test/integration/observability/request-log-retention.test.mjs
+  h_e36c3d654edcfe 67,75-78
+scripts/compact-request-history.py
+  h_e36c3d654edcfe 1-180
+scripts/deploy-release.mjs
+  h_e36c3d654edcfe 9,143,181,240,275-324
+scripts/release-persistent-logs.mjs
+  h_e36c3d654edcfe 84-203
+tests/system/retention-release.test.mjs
+  h_e36c3d654edcfe 1-77
+tests/system/test_compact_request_history.py
+  h_e36c3d654edcfe 1-86
+tests/system/test_merge_request_history.py
+  h_e36c3d654edcfe 21-22
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b46f17632666ca2da1f80129403be70934b5adf3",
+  "prompts": {},
+  "humans": {
+    "h_e36c3d654edcfe": {
+      "author": "nnnet <21066097+nnnet@users.noreply.github.com>"
+    }
+  }
+}
